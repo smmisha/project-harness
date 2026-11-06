@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.0",
+  "version": "2.0.6",
+  "status": "locally_verified",
+  "base_commit": "e036b32358a6a45ba628f3385e6aab5a07300735",
+  "changes_from_previous": "Adds the Systematic Debugging cycle and unexpected-failure trigger from the saved Gemini project-harness Skill. Bounds the two-attempt stop to the same defect and branch, preserves unknown-outcome reconciliation, and limits reversal to safe, authorized, isolated repair edits. Optional helper, schemas, references, and existing public tests are unchanged.",
+  "package": {
+    "path": "release/project-harness-2.0.6.zip",
+    "sha256": "29f1e04b32c5f2cadd345a6b98162ec5e0b46ca2ba51e491023b57c81185159c",
+    "size_bytes": 31184,
+    "entries": 19,
+    "manifest_sha256": "f806eff73fadcd85a32f73c9069d3c34375f53743a2d6e009f3f097958fb2248",
+    "skill_sha256": "3262a2f259581727ccacce251ef73aeeb839fbd5d5ed42930cc78043f11ea537",
+    "reproducible_rebuild": "Two local builds produced identical bytes: sorted manifest paths plus MANIFEST.sha256, project-harness/ prefix, fixed ZIP timestamp 2026-11-06T00:00:00, Unix regular-file mode 0644, deflate level 9. The ZIP timestamp is normalized metadata, not the verification time."
+  },
+  "environment": {
+    "platform": "Linux-6.18.57-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "python": "3.12.14"
+  },
+  "deterministic_tests": {
+    "public_package_suite": {
+      "command": "python3 -m unittest discover -s tests -v",
+      "source": "tests/test_release_package.py",
+      "status": "passed",
+      "started_at_utc": "2026-11-06T02:52:18.155992+00:00",
+      "finished_at_utc": "2026-11-06T02:52:18.827030+00:00",
+      "exit_code": 0,
+      "tests_run": 6,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0,
+      "output": "test_apply_keeps_previous_requirement_contents (test_release_package.ReleasePackageTests.test_apply_keeps_previous_requirement_contents) ... ok\ntest_apply_rejects_null_capabilities (test_release_package.ReleasePackageTests.test_apply_rejects_null_capabilities) ... ok\ntest_manifest_matches_repository_and_archive_bytes (test_release_package.ReleasePackageTests.test_manifest_matches_repository_and_archive_bytes) ... ok\ntest_new_project_cannot_pass_release_check (test_release_package.ReleasePackageTests.test_new_project_cannot_pass_release_check) ... ok\ntest_packaged_helper_initializes_and_validates_state (test_release_package.ReleasePackageTests.test_packaged_helper_initializes_and_validates_state) ... ok\ntest_validation_report_identifies_the_archive (test_release_package.ReleasePackageTests.test_validation_report_identifies_the_archive) ... ok\n\n----------------------------------------------------------------------\nRan 6 tests in 0.604s\n\nOK\n"
+    }
+  },
+  "structural_checks": {
+    "relative_skill_links": "passed",
+    "manifest_and_archive_readback": "passed",
+    "only_packaged_changes": [
+      "SKILL.md",
+      "VERSION"
+    ],
+    "agent_metadata": "Unchanged description and activation scope; existing agents/openai.yaml remains applicable."
+  },
+  "instruction_review": {
+    "status": "passed",
+    "scope": "Read-only consistency review of the final SKILL.md diff against recovery, permissions, preservation, and external rollback rules. Includes confirmed defects, unknown external outcomes, and two failed repairs with unrelated user changes. This is instruction review, not model-behavior evaluation."
+  },
+  "behavioral_evidence": "No model-behavior evaluation or regression-7/full-20-case run was performed for 2.0.6. Package tests do not establish that a model follows the new instructions.",
+  "historical_evidence": "The 112-test development-suite results for 2.0.5 remain historical evidence for the unchanged helper; they were not rerun and are not claimed as 2.0.6 results.",
+  "unverified": [
+    "Windows and macOS runs of 2.0.6",
+    "Full development suite, which is not in the public repository",
+    "Model behavior with the new Systematic Debugging instructions",
+    "Host-specific compatibility of 2.0.6"
+  ],
+  "verified_at_utc": "2026-11-06T02:52:18.827030+00:00"
+}
