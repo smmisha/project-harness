@@ -1,6 +1,38 @@
 # Project Harness
 
-Project Harness is a portable Agent Skill for planning, executing, continuing, recovering, verifying, and handing over multi-step projects. This repository contains the installable `2.0.8` Skill and its verified archive.
+Project Harness is a portable Agent Skill for planning, executing, continuing, recovering, verifying, and handing over multi-step projects. This repository contains the installable `2.1.0` Skill and its verified archive.
+
+`2.1.0` adds a loop that keeps working until the agreed checks pass. `SKILL.md` gains a short "Loop until
+verified" section, the new [`references/loop.md`](references/loop.md) describes it, and the optional helper
+gains one command, `loop`, with seven verbs: `arm`, `tick`, `observe`, `ask`, `amend`, `stop`, and `status`. The
+state, check, and event schemas and the existing helper commands are unchanged; the loop keeps its own files
+in `.harness/loop/` and never touches managed state.
+
+- **Contract.** Before the first change the agent and the user agree a goal, the checks that decide it, the
+  files the agent may not change (the tests and configuration behind those checks), a budget (by default 8
+  iterations and 60 minutes), and what may be done unasked. `loop arm` records it and runs nothing; the user
+  sees it and says yes.
+- **Ticks and verdicts.** Each `loop tick` runs the recorded commands on an unchanged snapshot of the watched
+  files and prints one verdict: `continue`, `reassess`, `waiting`, `blocked_owner`, `done`, `budget_exhausted`,
+  `stalled`, or `stopped`, with one exact next action. `done` needs every check to pass on one snapshot that
+  did not change while they ran, and supports `locally_verified` at most.
+- **Processes.** Each check runs with a time limit and an output limit. On Windows its whole process tree runs
+  in a job object and is ended on timeout, after it finishes, and when the helper itself is killed; on POSIX
+  its process group is ended the same way, except when the helper is killed.
+- **What it guarantees and what it does not.** The helper runs only the recorded commands, counts iterations
+  and time, binds `done` to an unchanged snapshot, and detects a changed contract, changed protected files, a
+  repeated state, and a change after `done`. It cannot establish that the user approved the contract, cannot
+  stop an agent with file access from rewriting the loop file, and does not notice weakened checks outside the
+  protected files, flaky checks, or side effects of the commands. The full list is in
+  [`references/loop.md`](references/loop.md).
+- **Hosts.** A loop starts only when the Skill is engaged: name it, or ask in words from its description, such
+  as "bring it to a verified result". Repeating turns is the host's job: in Claude Code and Codex CLI the user
+  can set `/goal` with the text that `loop arm` prints; without such a mechanism each turn runs one step.
+
+No model-behavior evaluation was run for 2.1.0: how agents follow the new section is not measured. The tests
+ran on Windows 11 and on Ubuntu 26.04.1 under WSL2; macOS runs only in CI.
+
+## Earlier changes
 
 `2.0.8` fixes one defect in the optional `scripts/harness.py` helper and updates the lock section of
 [`references/state-recovery.md`](references/state-recovery.md). `SKILL.md` and the state, check, and event
@@ -17,8 +49,6 @@ schemas are unchanged from 2.0.7.
   `clear-lock` refuses it without `--force` and names the reason. Existing `lock-status` keys keep their
   meaning, and older helpers read the new lock file unchanged. Two different computers with the same host name
   that share the project folder still cannot be told apart.
-
-## Earlier changes
 
 `2.0.7` changed only the optional `scripts/harness.py` helper, the helper section of
 [`references/state-recovery.md`](references/state-recovery.md), and the public tests. `SKILL.md` was unchanged
@@ -69,7 +99,7 @@ issue. All cases are covered by regression tests; `SKILL.md` is unchanged in bot
 
 ## Install
 
-Copy this directory into the Skills location supported by your AI host, preserving `SKILL.md`, `VERSION`, `LICENSE`, `MANIFEST.sha256`, `agents/`, `assets/`, `references/`, `schemas/`, and `scripts/`. Alternatively, extract [`project-harness-2.0.8.zip`](release/project-harness-2.0.8.zip) and copy its `project-harness/` directory. See [`SKILL.md`](SKILL.md) for activation and workflow instructions.
+Copy this directory into the Skills location supported by your AI host, preserving `SKILL.md`, `VERSION`, `LICENSE`, `MANIFEST.sha256`, `agents/`, `assets/`, `references/`, `schemas/`, and `scripts/`. Alternatively, extract [`project-harness-2.1.0.zip`](release/project-harness-2.1.0.zip) and copy its `project-harness/` directory. See [`SKILL.md`](SKILL.md) for activation and workflow instructions.
 
 Explicit invocation example:
 
@@ -80,20 +110,23 @@ Use $project-harness to continue this project from its current state to a verifi
 The Skill works without Python. For optional project-local managed state, Python 3.10+ provides a standard-library helper:
 
 ```text
-python /path/to/project-harness/scripts/harness.py init --root /path/to/project --name "Project name" --skill-version 2.0.8
+python /path/to/project-harness/scripts/harness.py init --root /path/to/project --name "Project name" --skill-version 2.1.0
 python /path/to/project-harness/scripts/harness.py status --root /path/to/project
 python /path/to/project-harness/scripts/harness.py validate --root /path/to/project
 python /path/to/project-harness/scripts/harness.py recover --root /path/to/project
 python /path/to/project-harness/scripts/harness.py release-check --root /path/to/project
 python /path/to/project-harness/scripts/harness.py lock-status --root /path/to/project
 python /path/to/project-harness/scripts/harness.py clear-lock --root /path/to/project --nonce <nonce from lock-status>
+python /path/to/project-harness/scripts/harness.py loop status --root /path/to/project
 ```
 
 The helper validates declared state and evidence. It does not prove semantic correctness, contact providers, deploy, send notifications, or authorize external actions.
 
 ## Evidence and limits
 
-The [`2.0.8` validation report](release/validation-report-2.0.8.json) records the archive hashes, the local test runs on Windows 11 and on Ubuntu 26.04.1 under WSL2, and a run of the lock rule with live and exited owners on both sides of Windows and WSL. See the [compatibility matrix](release/compatibility-matrix-2.0.8.md). The CI workflow runs the public tests on Windows, Ubuntu, and macOS with Python 3.10 and 3.15 for every push and pull request; its results are on the repository's Actions page. No model-behavior evaluation was performed for 2.0.8; the change does not touch `SKILL.md`.
+The [`2.1.0` validation report](release/validation-report-2.1.0.json) records the archive hashes and the local test runs on Windows 11 and on Ubuntu 26.04.1 under WSL2, including a real loop run on Windows. See the [compatibility matrix](release/compatibility-matrix-2.1.0.md). CI results for 2.1.0 are on the repository's Actions page. No model-behavior evaluation was performed for 2.1.0.
+
+The [`2.0.8` validation report](release/validation-report-2.0.8.json) records the archive hashes, the local test runs on Windows 11 and on Ubuntu 26.04.1 under WSL2, and a run of the lock rule with live and exited owners on both sides of Windows and WSL. See the [compatibility matrix](release/compatibility-matrix-2.0.8.md). The CI workflow runs the public tests on Windows, Ubuntu, and macOS with Python 3.10 and 3.15 for every push and pull request; its results are on the repository's Actions page. No model-behavior evaluation was performed for 2.0.8; that change did not touch `SKILL.md`.
 
 The [`2.0.7` validation report](release/validation-report-2.0.7.json) covers the helper hardening; after the merge, the [CI run on the 2.0.7 release commit](https://github.com/smmisha/project-harness/actions/runs/48788097558) passed its 85 public tests on all three CI systems.
 
@@ -111,4 +144,4 @@ From this repository with Python 3.10 or newer, run:
 python -m unittest discover -s tests -v
 ```
 
-The [public tests](tests/) cover the release archive and its report ([`test_release_package.py`](tests/test_release_package.py)), the package's version, manifest, frontmatter, word limit, and local links ([`test_package_consistency.py`](tests/test_package_consistency.py)), and the helper itself: state schema, checks, fingerprints, storage, migration, recovery, console output, evidence references, and abandoned locks. They use only the Python standard library. The development workspace keeps further tests for its packaging and evaluation tools; they are not part of this repository.
+The [public tests](tests/) cover the release archive and its report ([`test_release_package.py`](tests/test_release_package.py)), the package's version, manifest, frontmatter, word limit, and local links ([`test_package_consistency.py`](tests/test_package_consistency.py)), and the helper itself: state schema, checks, fingerprints, storage, migration, recovery, console output, evidence references, abandoned locks, and the loop (`test_loop_*.py`). They use only the Python standard library. The development workspace keeps further tests for its packaging and evaluation tools; they are not part of this repository.

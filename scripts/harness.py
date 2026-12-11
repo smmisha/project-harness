@@ -5,17 +5,25 @@ from __future__ import annotations
 
 import argparse
 import copy
+import errno
+import fnmatch
 import hashlib
 import json
 import os
 import platform
 import re
+import secrets
 import shutil
+import signal
 import socket
+import stat
+import struct
+import subprocess
 import sys
 import tempfile
+import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -1358,6 +1366,2362 @@ def migrate_project(root: Path, target_version: str) -> dict[str, Any]:
         release_lock(root, token)
 
 
+# ---------------------------------------------------------------------------
+# Loop until verified (2.1.0).
+#
+# The loop keeps its own files under .harness/loop/ and never reads or writes
+# the managed state (state.json, events.jsonl, history/) or its lock. It runs
+# only the commands of the recorded contract, only on an explicit `loop tick`,
+# and plans nothing in the background.
+# ---------------------------------------------------------------------------
+
+LOOP_SCHEMA = "loop-1"
+LOOP_ID_RE = re.compile(r"^L-[0-9a-f]{8}$")
+LOOP_CHECK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+LOOP_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+LOOP_BUILTIN_IGNORE = (
+    ".git", ".harness", "__pycache__", "node_modules", ".venv", "venv", ".tox",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", "*.pyc", "*.pyo",
+)
+LOOP_MAX_FILES = 2000
+LOOP_MAX_BYTES = 64 * 1024 * 1024
+LOOP_OUTPUT_LIMIT = 64 * 1024 * 1024
+LOOP_OUTPUT_KEEP = 1024 * 1024
+LOOP_KILL_WAIT_S = 2.0
+LOOP_WRITE_RETRY_S = 2.0
+LOOP_RECHECK_S = 0.2
+LOOP_WRITE_ATTEMPTS = 3
+LOOP_SLOW_WALK_S = 5.0
+LOOP_TAIL_CHECKS = 3
+LOOP_TAIL_LINES = 30
+LOOP_TAIL_CHARS = 3000
+LOOP_LIST_PRINT = 10
+LOOP_TICK_MARGIN_S = 30
+LOOP_BUDGET_DEFAULTS = {
+    "max_iterations": 8,
+    "minutes": 60,
+    "tick_budget_s": 90,
+    "max_wait_min": 30,
+    "reassess_at": 3,
+    "ask_at": 5,
+}
+LOOP_STATUSES = ("active", "done", "budget_exhausted", "stalled", "stopped")
+LOOP_TERMINAL = ("done", "budget_exhausted", "stalled", "stopped")
+LOOP_WIN_EXTS = (".com", ".exe", ".bat", ".cmd")
+LOOP_BATCH_FORBIDDEN = frozenset('"%^!&|<>()\r\n')
+LOOP_BATCH_PATH_FORBIDDEN = LOOP_BATCH_FORBIDDEN - frozenset("()")
+LOOP_SECRET_RE = re.compile(r"TOKEN|SECRET|KEY|PASS|AUTH|CRED", re.IGNORECASE)
+LOOP_NO_CWD_VAR = "NoDefaultCurrentDirectoryInExePath"
+LOOP_ASK = "End this turn and ask the owner"
+
+
+class LoopConflictError(HarnessError):
+    """loop.json was written by another command after this one read it."""
+
+
+class _LoopUnreadable(Exception):
+    def __init__(self, kind: str, detail: str):
+        super().__init__(detail)
+        self.kind = kind
+
+
+class _LoopStopWalk(Exception):
+    pass
+
+
+def _loop_now() -> datetime:
+    """Wall clock for deadlines, the wait window and log times (tests patch it)."""
+    return datetime.now(timezone.utc)
+
+
+def _loop_monotonic() -> float:
+    """Monotonic clock for command timeouts and the tick budget (tests patch it)."""
+    return time.monotonic()
+
+
+def _loop_sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _loop_iso(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _loop_parse_time(text: str) -> datetime:
+    # datetime.fromisoformat accepts a trailing Z only from Python 3.11.
+    value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if value.tzinfo is None:
+        raise ValueError("time without offset")
+    return value.astimezone(timezone.utc)
+
+
+def _loop_local(moment: datetime) -> str:
+    return moment.astimezone().isoformat(timespec="minutes")
+
+
+def _loop_parse_until(text: str, now: datetime) -> datetime:
+    raw = str(text).strip()
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", raw)
+    if match:
+        hour, minute = int(match.group(1)), int(match.group(2))
+        if hour > 23 or minute > 59:
+            raise HarnessError(f"until: no such local time: {raw}")
+        local_now = now.astimezone()
+        moment = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if moment <= local_now:
+            moment += timedelta(days=1)
+        return moment.astimezone(timezone.utc)
+    try:
+        value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HarnessError(
+            "until must be ISO 8601 with an offset (2026-12-12T07:00:00+02:00) or local HH:MM"
+        ) from exc
+    if value.tzinfo is None:
+        raise HarnessError("until needs an offset, for example 2026-12-12T07:00:00+02:00, or local HH:MM")
+    value = value.astimezone(timezone.utc)
+    if value <= now:
+        raise HarnessError("until is already in the past")
+    return value
+
+
+def _loop_clean(value: Any) -> Any:
+    """Defuse text that did not come from the helper before it is printed."""
+    if isinstance(value, str):
+        value = re.sub(r"(?i)harness-loop", "HARNESS_LOOP", value)
+        value = re.sub(r"(?i)verdict=", "verdict:", value)
+        return re.sub(r"(?i)loop=L-", "loop:L-", value)
+    if isinstance(value, list):
+        return [_loop_clean(item) for item in value]
+    if isinstance(value, dict):
+        return {_loop_clean(key): _loop_clean(item) for key, item in value.items()}
+    return value
+
+
+def _loop_few(items: list[Any]) -> list[Any]:
+    items = list(items)
+    if len(items) <= LOOP_LIST_PRINT:
+        return items
+    return items[:LOOP_LIST_PRINT] + [f"+{len(items) - LOOP_LIST_PRINT}"]
+
+
+def _loop_mask_env(env: dict[str, str]) -> dict[str, str]:
+    return {name: ("***" if LOOP_SECRET_RE.search(name) else value) for name, value in env.items()}
+
+
+# --- files and links -------------------------------------------------------
+
+def _loop_is_link(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attributes = getattr(st, "st_file_attributes", 0) or 0
+    tag = getattr(st, "st_reparse_tag", 0) or 0
+    # A name-surrogate reparse point: a Windows symlink or junction.
+    return bool(attributes & 0x400 and tag & 0x20000000)
+
+
+def _loop_lstat(path: Path | str) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
+
+class _LoopPaths:
+    def __init__(self, root: Path):
+        self.root = _root(root)
+        self.harness = self.root / ".harness"
+        self.dir = self.harness / "loop"
+        self.file = self.dir / "loop.json"
+        self.log = self.dir / "log.jsonl"
+        self.out = self.dir / "out"
+        self.archive = self.dir / "archive"
+        self.lock = self.dir / ".lock"
+        self.gitignore = self.dir / ".gitignore"
+
+    def rel(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix()
+
+    def check(self, create: bool = False) -> None:
+        for directory in (self.harness, self.dir, self.out, self.archive):
+            st = _loop_lstat(directory)
+            if st is None:
+                if not create:
+                    continue
+                directory.mkdir()
+                st = os.lstat(directory)
+            if _loop_is_link(st) or not stat.S_ISDIR(st.st_mode):
+                raise HarnessError(f"{self.rel(directory)} must be a real directory, not a link; ask the owner")
+        for item in (self.lock, self.gitignore, self.file, self.log):
+            self.check_file(item)
+
+    def check_file(self, path: Path) -> None:
+        st = _loop_lstat(path)
+        if st is not None and (_loop_is_link(st) or not stat.S_ISREG(st.st_mode)):
+            raise HarnessError(f"{self.rel(path)} must be a regular file, not a link; ask the owner")
+
+    def open(self, path: Path, flags: int) -> int:
+        self.check_file(path)
+        return os.open(path, flags | _O_NOFOLLOW | _O_BINARY, 0o600)
+
+
+def _loop_lock_byte(fd: int) -> None:
+    """Take the operating-system lock on the open .lock file without waiting."""
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+_LOOP_BUSY_ERRNOS = {
+    errno.EACCES,
+    errno.EAGAIN,
+    getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+    getattr(errno, "EDEADLK", -1),
+    getattr(errno, "EDEADLOCK", -1),
+}
+
+
+class _LoopLock:
+    def __init__(self, paths: _LoopPaths):
+        self.paths = paths
+        self.fd: int | None = None
+
+    def acquire(self, required: bool) -> bool:
+        fd = self.paths.open(self.paths.lock, os.O_RDWR | os.O_CREAT)
+        try:
+            _loop_lock_byte(fd)
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno in _LOOP_BUSY_ERRNOS:
+                raise HarnessError("another loop command holds the loop lock; repeat the call") from exc
+            if required:
+                raise HarnessError(
+                    "this disk does not support file locks, so the loop cannot run here; ask the owner"
+                ) from exc
+            return False
+        self.fd = fd
+        return True
+
+    def release(self) -> None:
+        if self.fd is None:
+            return
+        fd, self.fd = self.fd, None
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def _loop_replace(source: str, target: Path) -> None:
+    """Replace loop.json (tests patch this seam)."""
+    os.replace(source, target)
+
+
+def _loop_parse(raw: bytes) -> dict[str, Any]:
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _LoopUnreadable("unreadable", f"loop.json is not readable JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise _LoopUnreadable("unreadable", "loop.json is not an object")
+    if doc.get("schema_version") != LOOP_SCHEMA:
+        raise _LoopUnreadable("schema", f"loop.json has an unknown schema_version: {doc.get('schema_version')!r}")
+    problems = []
+    if not isinstance(doc.get("loop_id"), str) or not LOOP_ID_RE.fullmatch(doc["loop_id"]):
+        problems.append("loop_id")
+    for key in ("armed_sha256", "contract_sha256", "binding"):
+        if not isinstance(doc.get(key), str) or not LOOP_HEX_RE.fullmatch(doc[key]):
+            problems.append(key)
+    if not isinstance(doc.get("write_id"), str) or doc.get("status") not in LOOP_STATUSES:
+        problems.append("write_id/status")
+    contract = doc.get("contract")
+    if not isinstance(contract, dict) or not isinstance(contract.get("checks"), list):
+        problems.append("contract")
+    for key, kind in (("iterations", list), ("blocks", list), ("amends", int), ("iterations_used", int), ("epoch", int)):
+        if not isinstance(doc.get(key), kind):
+            problems.append(key)
+    if problems:
+        raise _LoopUnreadable("unreadable", "loop.json is damaged: " + ", ".join(problems))
+    return doc
+
+
+class _LoopStore:
+    """Reads and writes loop.json; every write is checked against what was read."""
+
+    def __init__(self, paths: _LoopPaths):
+        self.paths = paths
+        self.waited = 0.0  # all retries of one command share LOOP_WRITE_RETRY_S
+        self.expect: tuple[Any, ...] | None = None
+
+    def _wait_or_fail(self, message: str) -> None:
+        if self.waited >= LOOP_WRITE_RETRY_S:
+            raise HarnessError(message)
+        before = _loop_monotonic()
+        _loop_sleep(0.05)
+        self.waited += max(0.05, _loop_monotonic() - before)
+
+    def read_bytes(self) -> bytes | None:
+        while True:
+            self.paths.check_file(self.paths.file)
+            try:
+                with open(self.paths.file, "rb") as stream:
+                    return stream.read()
+            except FileNotFoundError:
+                return None
+            except PermissionError:
+                self._wait_or_fail("loop.json is held open by another process; repeat the call")
+
+    def load(self) -> tuple[bytes | None, dict[str, Any] | None]:
+        raw = self.read_bytes()
+        if raw is None:
+            return None, None
+        doc = _loop_parse(raw)
+        return raw, doc
+
+    def remember(self, raw: bytes | None, doc: dict[str, Any] | None) -> None:
+        if raw is None:
+            self.expect = ("absent",)
+        elif doc is None:
+            self.expect = ("bytes", raw)
+        else:
+            self.expect = ("doc", doc["loop_id"], doc["write_id"])
+
+    def matches(self) -> bool:
+        raw = self.read_bytes()
+        assert self.expect is not None
+        if self.expect[0] == "absent":
+            return raw is None
+        if self.expect[0] == "bytes":
+            return raw == self.expect[1]
+        if raw is None:
+            return False
+        try:
+            current = _loop_parse(raw)
+        except _LoopUnreadable:
+            return False
+        return current["loop_id"] == self.expect[1] and current["write_id"] == self.expect[2]
+
+    def verify(self) -> None:
+        if not self.matches():
+            raise LoopConflictError("loop.json was changed by another command; run loop status")
+
+    def write(self, doc: dict[str, Any]) -> None:
+        base = int(doc.get("revision", 0))
+        while True:
+            self.verify()
+            doc["revision"] = base + 1
+            doc["write_id"] = secrets.token_hex(8)
+            data = (json.dumps(doc, ensure_ascii=True, indent=1) + "\n").encode("ascii")
+            self.paths.check_file(self.paths.file)
+            fd, temp_name = tempfile.mkstemp(prefix=".loop.json.", suffix=".tmp", dir=self.paths.dir)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                _loop_replace(temp_name, self.paths.file)
+            except PermissionError:
+                doc["revision"] = base
+                self._wait_or_fail("loop.json could not be replaced; run loop status")
+                continue
+            finally:
+                try:
+                    os.unlink(temp_name)
+                except FileNotFoundError:
+                    pass
+            self.expect = ("doc", doc["loop_id"], doc["write_id"])
+            return
+
+
+def _loop_log(paths: _LoopPaths, event: dict[str, Any]) -> None:
+    line = json.dumps({"at": _loop_iso(_loop_now()), **event}, ensure_ascii=True, separators=(",", ":"))
+    fd = paths.open(paths.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    try:
+        os.write(fd, (line + "\n").encode("ascii"))
+    finally:
+        os.close(fd)
+
+
+def _loop_put_bytes(paths: _LoopPaths, target: Path, data: bytes) -> None:
+    paths.check_file(target)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_name, target)
+    finally:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+
+
+# --- paths inside the root -------------------------------------------------
+
+def _loop_cmp(path: str) -> str:
+    value = os.path.normcase(os.path.normpath(path))
+    return value.lower() if sys.platform == "darwin" else value
+
+
+def _loop_under(path: str, root: Path) -> bool:
+    """Whether the real location of a directory lies under the real root."""
+    child = _loop_cmp(os.path.realpath(path))
+    parent = _loop_cmp(os.path.realpath(str(root)))
+    return child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
+
+
+def _loop_abs_entry(entry: str) -> bool:
+    if os.name == "nt":
+        return bool(re.match(r"^([A-Za-z]:[\\/]|\\\\)", entry))
+    return entry.startswith("/")
+
+
+def _loop_rel(raw: object, label: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise HarnessError(f"{label}: paths must be non-empty strings")
+    portable = raw.replace("\\", "/")
+    if os.path.isabs(raw) or portable.startswith("/") or re.match(r"^[A-Za-z]:", portable):
+        raise HarnessError(f"{label}: use a path relative to the project root: {raw}")
+    parts = [part for part in portable.split("/") if part not in ("", ".")]
+    if ".." in parts:
+        raise HarnessError(f"{label}: '..' is not allowed: {raw}")
+    return "/".join(parts) or "."
+
+
+def _loop_full(root: Path, rel: str) -> Path:
+    return root if rel == "." else root.joinpath(*rel.split("/"))
+
+
+def _loop_check_dirs_not_links(root: Path, rel: str, label: str, include_last: bool) -> None:
+    if rel == ".":
+        return
+    parts = rel.split("/")
+    cursor = root
+    for index, part in enumerate(parts):
+        cursor = cursor / part
+        if index == len(parts) - 1 and not include_last:
+            return
+        st = _loop_lstat(cursor)
+        if st is not None and _loop_is_link(st):
+            raise HarnessError(f"{label}: a directory on the path is a link: {rel}")
+
+
+# --- snapshot --------------------------------------------------------------
+
+class _LoopSnapshot:
+    def __init__(self) -> None:
+        self.lines: dict[str, str] = {}
+        self.protect_paths: set[str] = set()
+        self.files = 0
+        self.bytes = 0
+        self.links = 0
+        self.too_large = False
+        self.seconds = 0.0
+
+    def add(self, rel: str, line: str, size: int, link: bool, protect: bool) -> None:
+        if protect:
+            self.protect_paths.add(rel)
+        if rel in self.lines:
+            self.lines[rel] = line
+            return
+        self.lines[rel] = line
+        self.files += 1
+        self.bytes += size
+        self.links += int(link)
+        if self.files > LOOP_MAX_FILES or self.bytes > LOOP_MAX_BYTES:
+            raise _LoopStopWalk()
+
+    @property
+    def digest(self) -> str:
+        text = "".join(self.lines[key] + "\n" for key in sorted(self.lines))
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def counts(self) -> dict[str, Any]:
+        return {
+            "files": self.files,
+            "bytes": self.bytes,
+            "links": self.links,
+            "seconds": round(self.seconds, 2),
+            "over_limit": self.too_large,
+        }
+
+
+def _loop_fold_case() -> bool:
+    return os.name == "nt" or sys.platform == "darwin"
+
+
+def _loop_matcher(patterns: Iterable[str]):
+    fold = _loop_fold_case()
+    prepared = []
+    for pattern in patterns:
+        item = pattern.replace("\\", "/").strip("/")
+        prepared.append(item.lower() if fold else item)
+
+    def ignored(name: str, rel: str) -> bool:
+        if fold:
+            name, rel = name.lower(), rel.lower()
+        return any(fnmatch.fnmatchcase(name, item) or fnmatch.fnmatchcase(rel, item) for item in prepared)
+
+    return ignored
+
+
+def _loop_readlink(path: str) -> str:
+    try:
+        return os.readlink(path)
+    except (OSError, ValueError):
+        return "?"
+
+
+def _loop_file_line(full: str, rel: str, size: int) -> str | None:
+    try:
+        return f"{rel} | {size} | {_sha256_file(Path(full))}"
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        return f"{rel} | {size} | unreadable"
+
+
+def _loop_walk(root: Path, rel: str, ignored, snap: _LoopSnapshot, protect: bool) -> None:
+    full = str(_loop_full(root, rel))
+    st = _loop_lstat(full)
+    if st is not None:
+        _loop_visit(full, rel, st, ignored, snap, protect)
+
+
+def _loop_visit(full: str, rel: str, st: os.stat_result, ignored, snap: _LoopSnapshot, protect: bool) -> None:
+    if _loop_is_link(st):
+        snap.add(rel, f"{rel} | link | {_loop_readlink(full)}", 0, True, protect)
+    elif stat.S_ISDIR(st.st_mode):
+        try:
+            with os.scandir(full) as iterator:
+                entries = sorted(iterator, key=lambda item: item.name)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError:
+            snap.add(rel, f"{rel} | dir | unreadable", 0, False, protect)
+            return
+        for entry in entries:
+            child = entry.name if rel == "." else f"{rel}/{entry.name}"
+            if ignored(entry.name, child):
+                continue
+            child_st = _loop_lstat(entry.path)
+            if child_st is not None:
+                _loop_visit(entry.path, child, child_st, ignored, snap, protect)
+    elif stat.S_ISREG(st.st_mode):
+        line = _loop_file_line(full, rel, st.st_size)
+        if line is not None:
+            snap.add(rel, line, st.st_size, False, protect)
+
+
+def _loop_named_line(root: Path, rel: str) -> tuple[str, int, bool] | None:
+    full = str(_loop_full(root, rel))
+    st = _loop_lstat(full)
+    if st is None:
+        return None
+    if _loop_is_link(st):
+        target = _loop_readlink(full)
+        try:
+            size = os.stat(full).st_size
+            return f"{rel} | {size} | {_sha256_file(Path(full))} | link {target}", size, True
+        except OSError:
+            return f"{rel} | link | {target}", 0, True
+    if stat.S_ISREG(st.st_mode):
+        line = _loop_file_line(full, rel, st.st_size)
+        return (line, st.st_size, False) if line else None
+    return None
+
+
+def _loop_snapshot(root: Path, contract: dict[str, Any]) -> _LoopSnapshot:
+    started = _loop_monotonic()
+    snap = _LoopSnapshot()
+    builtin = _loop_matcher(LOOP_BUILTIN_IGNORE)
+    full_ignore = _loop_matcher(LOOP_BUILTIN_IGNORE + tuple(contract.get("ignore", [])))
+    try:
+        for rel in contract.get("watch", []):
+            _loop_walk(root, rel, full_ignore, snap, False)
+        for rel in contract.get("protect", []):
+            _loop_walk(root, rel, builtin, snap, True)
+        for rel in contract.get("named", []):
+            found = _loop_named_line(root, rel)
+            if found is None:
+                snap.lines.pop(rel, None)
+            else:
+                snap.add(rel, found[0], found[1], found[2], True)
+    except _LoopStopWalk:
+        snap.too_large = True
+    snap.seconds = _loop_monotonic() - started
+    return snap
+
+
+def _loop_changed_paths(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    keys = set(before) | set(after)
+    return sorted(key for key in keys if before.get(key) != after.get(key))
+
+
+# --- contract --------------------------------------------------------------
+
+def _loop_binding(root: Path) -> str:
+    if os.name == "nt":
+        family = "windows"
+    elif sys.platform == "darwin":
+        family = "darwin"
+    elif sys.platform.startswith("linux"):
+        family = "linux"
+    else:
+        family = sys.platform
+    text = "\0".join((family, socket.gethostname(), os.path.normcase(os.path.realpath(str(root)))))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _loop_contract_hash(doc: dict[str, Any]) -> str:
+    material = {key: doc.get(key) for key in ("loop_id", "armed_at", "armed_by", "binding", "contract")}
+    text = json.dumps(material, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def _loop_integrity(doc: dict[str, Any], root: Path) -> str | None:
+    if _loop_contract_hash(doc) != doc["contract_sha256"]:
+        return "contract_changed"
+    if _loop_binding(root) != doc["binding"]:
+        return "foreign_contract"
+    return None
+
+
+def _loop_env_get(env: dict[str, str], name: str) -> str | None:
+    for key, value in env.items():
+        if (key.upper() == name.upper()) if os.name == "nt" else key == name:
+            return value
+    return None
+
+
+def _loop_candidates(name: str) -> list[str]:
+    if os.name != "nt" or os.path.splitext(name)[1].lower() in LOOP_WIN_EXTS:
+        return [name]
+    return [name + ext for ext in LOOP_WIN_EXTS]
+
+
+def _loop_runnable(path: str) -> bool:
+    if not os.path.isfile(path):
+        return False
+    return os.name == "nt" or os.access(path, os.X_OK)
+
+
+def _loop_not_runnable_hint(name: str, found_plain: bool) -> str:
+    if os.name == "nt" and found_plain:
+        return (
+            f"{name} is not a .com, .exe, .bat or .cmd file; run it through its interpreter, "
+            f"for example [\"python\", \"{name}\"]"
+        )
+    return f"executable not found: {name}"
+
+
+def _loop_resolve_exe(root: Path, name: str, env: dict[str, str], notes: list[str]) -> tuple[str, bool]:
+    """Find a check's executable once, at arm. Returns (absolute path, inside root)."""
+    if not isinstance(name, str) or not name:
+        raise HarnessError("argv[0] must be a non-empty string")
+    separators = ("/", "\\") if os.name == "nt" else ("/",)
+    if not any(sep in name for sep in separators):
+        path_value = _loop_env_get(env, "PATH")
+        if path_value is None:
+            path_value = os.environ.get("PATH", "")
+        found_plain = False
+        for entry in path_value.split(os.pathsep):
+            if not entry or not _loop_abs_entry(entry):
+                continue
+            if _loop_under(entry, root):
+                has_name = any(_loop_runnable(os.path.join(entry, c)) for c in _loop_candidates(name))
+                notes.append(
+                    f"skipped PATH entry inside the project root: {entry}"
+                    + (f" (it contains {name}; give the path explicitly to use it)" if has_name else "")
+                )
+                continue
+            for candidate in _loop_candidates(name):
+                path = os.path.join(entry, candidate)
+                if _loop_runnable(path):
+                    return path, False
+            found_plain = found_plain or os.path.isfile(os.path.join(entry, name))
+        raise HarnessError(_loop_not_runnable_hint(name, found_plain))
+    if os.path.isabs(name) and not _loop_under(os.path.dirname(name), root):
+        for candidate in _loop_candidates(name):
+            if _loop_runnable(candidate):
+                return candidate, False
+        raise HarnessError(_loop_not_runnable_hint(name, os.path.isfile(name)))
+    if os.path.isabs(name):
+        root_text = _loop_cmp(str(root)).rstrip(os.sep) + os.sep
+        if not _loop_cmp(name).startswith(root_text):
+            raise HarnessError(f"executable inside the project root must be given relative to the root: {name}")
+        relative = os.path.normpath(name)[len(root_text):]
+    else:
+        relative = name
+    rel = _loop_rel(relative, "executable")
+    _loop_check_dirs_not_links(root, rel, "executable", include_last=False)
+    base = str(_loop_full(root, rel))
+    for candidate in _loop_candidates(base):
+        if _loop_runnable(candidate):
+            return candidate, True
+    raise HarnessError(_loop_not_runnable_hint(rel, os.path.isfile(base)))
+
+
+def _loop_root_rel(root: Path, path: str) -> str | None:
+    try:
+        relative = os.path.relpath(os.path.normpath(path), str(root))
+    except ValueError:
+        return None
+    if relative == os.curdir or relative.startswith(os.pardir):
+        return None
+    return relative.replace("\\", "/")
+
+
+def _loop_prepare_check(root: Path, raw: object, budget: dict[str, Any], notes: list[str], named: set[str]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise HarnessError("each check must be an object")
+    check_id = raw.get("id")
+    if not isinstance(check_id, str) or not LOOP_CHECK_ID_RE.fullmatch(check_id):
+        raise HarnessError(f"check id must match ^[A-Za-z0-9_-]{{1,40}}$: {check_id!r}")
+    kind = raw.get("kind")
+    if kind == "observe":
+        unknown = set(raw) - {"id", "kind", "owner_go"}
+        if unknown:
+            raise HarnessError(f"check {check_id}: unknown fields: {', '.join(sorted(unknown))}")
+        owner_go = raw.get("owner_go", False)
+        if not isinstance(owner_go, bool):
+            raise HarnessError(f"check {check_id}: owner_go must be true or false")
+        return {"id": check_id, "kind": "observe", "owner_go": owner_go}
+    if kind != "cmd":
+        raise HarnessError(f"check {check_id}: kind must be cmd or observe")
+    unknown = set(raw) - {"id", "kind", "argv", "cwd", "timeout_s", "env"}
+    if unknown:
+        raise HarnessError(f"check {check_id}: unknown fields: {', '.join(sorted(unknown))}")
+    argv = raw.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(item, str) for item in argv):
+        raise HarnessError(f"check {check_id}: argv must be a non-empty list of strings")
+    timeout = raw.get("timeout_s", 60)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise HarnessError(f"check {check_id}: timeout_s must be a positive number")
+    if timeout > budget["tick_budget_s"]:
+        raise HarnessError(
+            f"check {check_id}: timeout_s {timeout} exceeds tick_budget_s {budget['tick_budget_s']}; "
+            "raise the tick budget or make the check kind observe"
+        )
+    env = raw.get("env", {})
+    if not isinstance(env, dict) or not all(
+        isinstance(key, str) and key and "=" not in key and "\0" not in key and isinstance(value, str)
+        for key, value in env.items()
+    ):
+        raise HarnessError(f"check {check_id}: env must map variable names to strings")
+    if any(key.upper() == LOOP_NO_CWD_VAR.upper() for key in env):
+        raise HarnessError(f"check {check_id}: env must not set {LOOP_NO_CWD_VAR}")
+    cwd_rel = _loop_rel(raw.get("cwd", "."), f"check {check_id} cwd")
+    cwd = _loop_full(root, cwd_rel)
+    if not cwd.is_dir() or not _loop_under(str(cwd), root):
+        raise HarnessError(f"check {check_id}: cwd must be an existing directory inside the root: {cwd_rel}")
+    exe, inside = _loop_resolve_exe(root, argv[0], env, notes)
+    if inside:
+        rel = _loop_root_rel(root, exe)
+        if rel:
+            named.add(rel)
+            notes.append(f"check {check_id}: executable lies inside the project root and is protected: {rel}")
+    batch = os.name == "nt" and os.path.splitext(exe)[1].lower() in (".bat", ".cmd")
+    if batch:
+        for argument in argv[1:]:
+            bad = sorted(set(argument) & LOOP_BATCH_FORBIDDEN)
+            if bad:
+                raise HarnessError(
+                    f"check {check_id}: batch file argument contains {''.join(bad)!r}; call the real "
+                    "executable or move the command into a script file"
+                )
+        for label, value in (("path", exe), ("working directory", str(cwd))):
+            bad = sorted(set(value) & LOOP_BATCH_PATH_FORBIDDEN)
+            if bad:
+                raise HarnessError(
+                    f"check {check_id}: batch file {label} contains {''.join(bad)!r}; call the real "
+                    "executable or move the project"
+                )
+        if str(cwd).startswith("\\\\"):
+            raise HarnessError(f"check {check_id}: a batch file cannot start in a UNC directory")
+    for argument in argv[1:]:
+        if not argument:
+            continue
+        candidate = argument if os.path.isabs(argument) else os.path.join(str(cwd), argument)
+        rel = _loop_root_rel(root, candidate)
+        if rel and os.path.isfile(candidate) and ".." not in rel.split("/"):
+            named.add(rel)
+    return {
+        "id": check_id,
+        "kind": "cmd",
+        "argv": list(argv),
+        "exe": exe,
+        "exe_inside_root": inside,
+        "cwd": cwd_rel,
+        "timeout_s": timeout,
+        "env": dict(env),
+    }
+
+
+def _loop_int(value: object, label: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise HarnessError(f"budget.{label} must be an integer of at least {minimum}")
+    return value
+
+
+def _loop_prepare_contract(root: Path, candidate: object, now: datetime, notes: list[str]) -> dict[str, Any]:
+    if not isinstance(candidate, dict):
+        raise HarnessError("contract must be a JSON object")
+    unknown = set(candidate) - {"goal", "checks", "watch", "ignore", "protect", "budget", "autonomy"}
+    if unknown:
+        raise HarnessError(f"contract has unknown fields: {', '.join(sorted(unknown))}")
+    goal = candidate.get("goal")
+    if not isinstance(goal, str) or not goal.strip():
+        raise HarnessError("goal must be one non-empty phrase")
+    raw_budget = candidate.get("budget", {})
+    if not isinstance(raw_budget, dict):
+        raise HarnessError("budget must be an object")
+    unknown = set(raw_budget) - set(LOOP_BUDGET_DEFAULTS) - {"until"}
+    if unknown:
+        raise HarnessError(f"budget has unknown fields: {', '.join(sorted(unknown))}")
+    if "minutes" in raw_budget and "until" in raw_budget:
+        raise HarnessError("budget takes minutes or until, not both")
+    budget: dict[str, Any] = {}
+    for key, default in LOOP_BUDGET_DEFAULTS.items():
+        if key == "minutes" and "until" in raw_budget:
+            continue
+        minimum = 0 if key == "ask_at" else 1
+        budget[key] = _loop_int(raw_budget.get(key, default), key, minimum)
+    if "until" in raw_budget:
+        deadline = _loop_parse_until(raw_budget["until"], now)
+        budget["until"] = _loop_iso(deadline)
+    else:
+        deadline = now + timedelta(minutes=budget["minutes"])
+    checks_raw = candidate.get("checks")
+    if not isinstance(checks_raw, list) or not 1 <= len(checks_raw) <= 20:
+        raise HarnessError("checks must list from 1 to 20 checks")
+    named: set[str] = set()
+    checks = [_loop_prepare_check(root, item, budget, notes, named) for item in checks_raw]
+    folded = [check["id"].lower() for check in checks]
+    if len(folded) != len(set(folded)):
+        raise HarnessError("check ids must be unique (ignoring case)")
+    lists: dict[str, list[str]] = {}
+    for key in ("watch", "ignore", "protect"):
+        value = candidate.get(key, [] if key != "watch" else None)
+        if value is None:
+            raise HarnessError("watch is required: the files and directories that make up the project state, for example [\".\"]")
+        if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+            raise HarnessError(f"{key} must be a list of non-empty strings")
+        lists[key] = list(value)
+    if not lists["watch"]:
+        raise HarnessError("watch must name at least one path")
+    watch = [_loop_rel(item, "watch") for item in lists["watch"]]
+    protect = [_loop_rel(item, "protect") for item in lists["protect"]]
+    for label, items in (("watch", watch), ("protect", protect)):
+        for rel in items:
+            _loop_check_dirs_not_links(root, rel, label, include_last=False)
+            if _loop_lstat(_loop_full(root, rel)) is None:
+                raise HarnessError(f"{label} path does not exist: {rel}")
+    for rel in protect:
+        full = _loop_full(root, rel)
+        st = _loop_lstat(full)
+        if st is not None and stat.S_ISREG(st.st_mode):
+            named.add(rel)
+    autonomy_raw = candidate.get("autonomy", {})
+    if not isinstance(autonomy_raw, dict) or set(autonomy_raw) - {"allowed", "ask"}:
+        raise HarnessError("autonomy must be an object with the lists allowed and ask")
+    autonomy = {}
+    for key in ("allowed", "ask"):
+        value = autonomy_raw.get(key, [])
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise HarnessError(f"autonomy.{key} must be a list of strings")
+        autonomy[key] = list(value)
+    return {
+        "goal": goal.strip(),
+        "checks": checks,
+        "watch": watch,
+        "ignore": [item.replace("\\", "/") for item in lists["ignore"]],
+        "protect": protect,
+        "budget": budget,
+        "deadline": _loop_iso(deadline),
+        "autonomy": autonomy,
+        "named": sorted(named),
+        "protected": {},
+    }
+
+
+def _loop_protected_records(contract: dict[str, Any], snap: _LoopSnapshot) -> dict[str, str]:
+    paths = set(snap.protect_paths) | set(contract.get("named", []))
+    return {path: snap.lines[path] for path in sorted(paths) if path in snap.lines}
+
+
+def _loop_protected_changes(contract: dict[str, Any], snap: _LoopSnapshot) -> list[str]:
+    return sorted(path for path, line in contract["protected"].items() if snap.lines.get(path) != line)
+
+
+def _loop_protect_added(contract: dict[str, Any], snap: _LoopSnapshot) -> list[str]:
+    return sorted(path for path in snap.protect_paths if path not in contract["protected"])
+
+
+# --- processes ---------------------------------------------------------------
+
+_LOOP_WIN: dict[str, Any] = {}
+
+
+def _loop_win() -> dict[str, Any]:
+    """Load the Windows functions the loop needs (once)."""
+    if _LOOP_WIN:
+        return _LOOP_WIN
+    import ctypes
+
+    void, u32, i32 = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    signatures = {
+        "CreateJobObjectW": ((void, ctypes.c_wchar_p), void),
+        "SetInformationJobObject": ((void, i32, void, u32), i32),
+        "AssignProcessToJobObject": ((void, void), i32),
+        "TerminateJobObject": ((void, u32), i32),
+        "QueryInformationJobObject": ((void, i32, void, u32, void), i32),
+        "CloseHandle": ((void,), i32),
+        "OpenProcess": ((u32, i32, u32), void),
+        "GetExitCodeProcess": ((void, ctypes.POINTER(u32)), i32),
+        "GetProcessTimes": ((void,) + (ctypes.POINTER(ctypes.c_ulonglong),) * 4, i32),
+        "GetSystemDirectoryW": ((ctypes.c_wchar_p, u32), u32),
+    }
+    for name, (argtypes, restype) in signatures.items():
+        function = getattr(kernel32, name)
+        function.argtypes = argtypes
+        function.restype = restype
+    ntdll = ctypes.WinDLL("ntdll")
+    ntdll.NtResumeProcess.argtypes = (void,)
+    ntdll.NtResumeProcess.restype = ctypes.c_long
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_ulonglong) for name in ("r", "w", "o", "rb", "wb", "ob")]
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", u32),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", u32),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", u32),
+            ("SchedulingClass", u32),
+        ]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimits),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    class Accounting(ctypes.Structure):
+        _fields_ = [("times", ctypes.c_longlong * 4), ("counts", u32 * 4)]
+
+    _LOOP_WIN.update(
+        ctypes=ctypes, kernel32=kernel32, ntdll=ntdll, ExtendedLimits=ExtendedLimits, Accounting=Accounting
+    )
+    return _LOOP_WIN
+
+
+def _loop_system_program(name: str) -> str:
+    """Absolute path of a Windows system program; never searched by bare name."""
+    win = _loop_win()
+    buffer = win["ctypes"].create_unicode_buffer(520)
+    length = win["kernel32"].GetSystemDirectoryW(buffer, 520)
+    if not length or length >= 520:
+        raise HarnessError("cannot locate the Windows system directory")
+    return os.path.join(buffer.value, name)
+
+
+class _LoopJob:
+    """A Windows job object that ends every process of one check."""
+
+    def __init__(self, handle: int):
+        self.handle = handle
+
+    @classmethod
+    def create(cls) -> "_LoopJob | None":
+        try:
+            win = _loop_win()
+            kernel32 = win["kernel32"]
+            handle = kernel32.CreateJobObjectW(None, None)
+            if not handle:
+                return None
+            limits = win["ExtendedLimits"]()
+            limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            size = win["ctypes"].sizeof(limits)
+            if not kernel32.SetInformationJobObject(handle, 9, win["ctypes"].byref(limits), size):
+                kernel32.CloseHandle(handle)
+                return None
+            return cls(handle)
+        except (OSError, AttributeError):
+            return None
+
+    def adopt(self, process: subprocess.Popen) -> bool:
+        win = _loop_win()
+        return bool(win["kernel32"].AssignProcessToJobObject(self.handle, int(process._handle)))
+
+    def active(self) -> int:
+        win = _loop_win()
+        info = win["Accounting"]()
+        ok = win["kernel32"].QueryInformationJobObject(
+            self.handle, 1, win["ctypes"].byref(info), win["ctypes"].sizeof(info), None
+        )
+        return int(info.counts[2]) if ok else -1
+
+    def terminate(self) -> bool:
+        _loop_win()["kernel32"].TerminateJobObject(self.handle, 1)
+        deadline = _loop_monotonic() + LOOP_KILL_WAIT_S
+        while _loop_monotonic() < deadline:
+            if self.active() == 0:
+                return True
+            time.sleep(0.02)
+        return self.active() == 0
+
+    def close(self) -> None:
+        if self.handle:
+            _loop_win()["kernel32"].CloseHandle(self.handle)
+            self.handle = 0
+
+
+def _loop_resume(process: subprocess.Popen) -> None:
+    _loop_win()["ntdll"].NtResumeProcess(int(process._handle))
+
+
+def _loop_proc_start(pid: int) -> tuple[str, str | None]:
+    """Read a process start time: ("ok", value), ("gone"|"denied"|"unknown", None)."""
+    if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        return "unknown", None
+    if os.name == "nt":
+        win = _loop_win()
+        kernel32, ctypes = win["kernel32"], win["ctypes"]
+        handle = kernel32.OpenProcess(0x1000, 0, pid)
+        if not handle:
+            error = ctypes.get_last_error()
+            return ("denied", None) if error == 5 else ("gone", None) if error == 87 else ("unknown", None)
+        try:
+            code = ctypes.c_uint32()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != 259:
+                return "gone", None
+            times = [ctypes.c_ulonglong() for _ in range(4)]
+            if not kernel32.GetProcessTimes(handle, *[ctypes.byref(item) for item in times]):
+                return "unknown", None
+            return "ok", str(times[0].value)
+        finally:
+            kernel32.CloseHandle(handle)
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as stream:
+                data = stream.read()
+            with open("/proc/sys/kernel/random/boot_id", "r", encoding="ascii") as stream:
+                boot = stream.read().strip()
+        except FileNotFoundError:
+            return "gone", None
+        except PermissionError:
+            return "denied", None
+        except OSError:
+            return "unknown", None
+        fields = data[data.rindex(b")") + 2:].split()
+        if not fields or fields[0] in (b"Z", b"X"):
+            return "gone", None
+        return "ok", f"{boot}:{fields[19].decode('ascii')}"
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL(None, use_errno=True)
+            buffer = ctypes.create_string_buffer(136)
+            size = libc.proc_pidinfo(ctypes.c_int(pid), ctypes.c_int(3), ctypes.c_uint64(0), buffer, ctypes.c_int(136))
+        except (OSError, AttributeError):
+            return "unknown", None
+        if size <= 0:
+            error = ctypes.get_errno()
+            return ("gone", None) if error == errno.ESRCH else ("denied", None) if error == errno.EPERM else ("unknown", None)
+        if size < 136:
+            return "unknown", None
+        status = struct.unpack_from("<I", buffer, 4)[0]
+        if status == 5:  # SZOMB
+            return "gone", None
+        seconds, micros = struct.unpack_from("<QQ", buffer, 120)
+        return "ok", f"{seconds}.{micros:06d}"
+    return "unknown", None
+
+
+def _loop_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _loop_stop_group(pgid: int, process: subprocess.Popen | None = None) -> bool:
+    """SIGTERM the group, SIGKILL whatever is left after 2 s; True when it is gone."""
+    def gone() -> bool:
+        if process is not None:
+            process.poll()
+        return not _loop_group_exists(pgid)
+
+    for signal_number in (signal.SIGTERM, signal.SIGKILL):
+        if gone():
+            return True
+        try:
+            os.killpg(pgid, signal_number)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+        deadline = _loop_monotonic() + LOOP_KILL_WAIT_S
+        while _loop_monotonic() < deadline:
+            if gone():
+                return True
+            time.sleep(0.02)
+    return gone()
+
+
+def _loop_taskkill(pid: int) -> None:
+    try:
+        subprocess.run(
+            [_loop_system_program("taskkill.exe"), "/PID", str(pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=0x08000000,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, HarnessError):
+        pass
+
+
+def _loop_check_env(extra: dict[str, str]) -> dict[str, str]:
+    env = dict(os.environ)
+    windows = os.name == "nt"
+    for name, value in extra.items():
+        if windows:
+            for key in [key for key in env if key.upper() == name.upper()]:
+                del env[key]
+        env[name] = value
+    for key in list(env):
+        if (key.upper() if windows else key) == "PATH":
+            env[key] = os.pathsep.join(
+                entry for entry in env[key].split(os.pathsep) if entry and _loop_abs_entry(entry)
+            )
+    if windows:
+        for key in [key for key in env if key.upper() == LOOP_NO_CWD_VAR.upper()]:
+            del env[key]
+        env[LOOP_NO_CWD_VAR] = "1"
+    return env
+
+
+def _loop_trim_output(path: Path) -> None:
+    try:
+        with open(path, "r+b") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            if size <= LOOP_OUTPUT_KEEP:
+                return
+            stream.seek(size - LOOP_OUTPUT_KEEP)
+            tail = stream.read()
+            stream.seek(0)
+            stream.write(tail)
+            stream.truncate()
+    except OSError:
+        pass
+
+
+def _loop_not_started(exc: OSError, started: float) -> dict[str, Any]:
+    """The executable exists but the system refused to start it (not a program, no permission)."""
+    return {
+        "result": "error", "reason": "cannot_start", "code": None, "errno": exc.errno,
+        "seconds": round(_loop_monotonic() - started, 2), "flags": [],
+    }
+
+
+def _loop_execute(paths: _LoopPaths, check: dict[str, Any], on_started) -> dict[str, Any]:
+    """Run one cmd check to completion. on_started(pid, start, pgid) records the pid."""
+    exe = check["exe"]
+    if not os.path.isfile(exe):
+        return {"result": "error", "reason": "missing_executable", "code": None, "seconds": 0.0, "flags": []}
+    cwd = _loop_full(paths.root, check["cwd"])
+    env = _loop_check_env(check.get("env", {}))
+    out_path = paths.out / f"{check['id']}.txt"
+    fd = paths.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    output = os.fdopen(fd, "wb")
+    flags: list[str] = []
+    process: subprocess.Popen | None = None
+    job: _LoopJob | None = None
+    windows = os.name == "nt"
+    started = _loop_monotonic()
+    result: dict[str, Any] = {}
+
+    def stop_tree() -> bool:
+        assert process is not None
+        if windows:
+            if job is not None:
+                return job.terminate()
+            if process.poll() is None:
+                _loop_taskkill(process.pid)
+            try:
+                process.wait(LOOP_KILL_WAIT_S)
+            except subprocess.TimeoutExpired:
+                return False
+            return True
+        return _loop_stop_group(process.pid, process)
+
+    try:
+        argv = [exe] + list(check["argv"][1:])
+        if windows:
+            job = _LoopJob.create()
+            creation = 0x08000000 | (0x4 if job else 0)  # CREATE_NO_WINDOW, CREATE_SUSPENDED
+            try:
+                process = subprocess.Popen(
+                    argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=output,
+                    stderr=subprocess.STDOUT, creationflags=creation,
+                )
+            except OSError as exc:
+                return _loop_not_started(exc, started)
+            if job is not None and not job.adopt(process):
+                job.close()
+                job = None
+            if job is None:
+                flags.append("job_unavailable")
+            pgid = None
+        else:
+            try:
+                process = subprocess.Popen(
+                    argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=output,
+                    stderr=subprocess.STDOUT, start_new_session=True,
+                )
+            except OSError as exc:
+                return _loop_not_started(exc, started)
+            pgid = process.pid
+        state, value = _loop_proc_start(process.pid)
+        on_started(process.pid, value if state == "ok" else None, pgid)
+        if windows and creation & 0x4:
+            _loop_resume(process)
+        deadline = started + float(check["timeout_s"])
+        next_size = started + 0.5
+        while True:
+            code = process.poll()
+            if code is not None:
+                result = {"result": "passed" if code == 0 else "failed", "code": code}
+                break
+            now = _loop_monotonic()
+            if now >= deadline:
+                result = {"result": "timeout", "code": None, "reason": f"over {check['timeout_s']} s"}
+                if not stop_tree():
+                    flags.append("kill_incomplete")
+                break
+            if now >= next_size:
+                next_size = now + 0.5
+                if os.fstat(output.fileno()).st_size > LOOP_OUTPUT_LIMIT:
+                    result = {"result": "error", "code": None, "reason": "output_limit"}
+                    if not stop_tree():
+                        flags.append("kill_incomplete")
+                    break
+            time.sleep(0.02)
+        if result["result"] in ("passed", "failed"):
+            # Descendants left behind by a finished check are stopped too.
+            leftovers = job.active() if job is not None else 1
+            if leftovers != 0 and (job is not None or not windows) and not stop_tree():
+                flags.append("kill_incomplete")
+    except BaseException:
+        if process is not None:
+            try:
+                if windows and job is not None:
+                    job.terminate()
+                elif process.poll() is None or not windows:
+                    stop_tree()
+                process.wait(LOOP_KILL_WAIT_S)
+            except Exception:
+                pass
+        raise
+    finally:
+        output.close()
+        if job is not None:
+            job.close()
+        if process is not None and process.returncode is None:
+            try:
+                process.wait(LOOP_KILL_WAIT_S)
+            except subprocess.TimeoutExpired:
+                pass
+    _loop_trim_output(out_path)
+    result["seconds"] = round(_loop_monotonic() - started, 2)
+    result["flags"] = sorted(set(flags))
+    return result
+
+
+def _loop_run_state(run: dict[str, Any]) -> str:
+    """Classify an unfinished-run record: gone, foreign, ours or orphan."""
+    pid = run.get("pid")
+    if pid is None:
+        return "gone"
+    recorded = run.get("start")
+    if recorded is None:
+        alive = _process_alive(pid)
+        return "gone" if alive is False else "orphan"
+    state, value = _loop_proc_start(pid)
+    if state == "gone":
+        return "gone"
+    if state == "denied":
+        return "foreign"
+    if state == "ok":
+        return "ours" if value == recorded else "foreign"
+    return "orphan"
+
+
+# --- verdicts ----------------------------------------------------------------
+
+def _loop_iteration(doc: dict[str, Any], number: int) -> dict[str, Any] | None:
+    for item in doc["iterations"]:
+        if item.get("n") == number:
+            return item
+    return None
+
+
+def _loop_checks(doc: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    return [check for check in doc["contract"]["checks"] if check["kind"] == kind]
+
+
+def _loop_sets(doc: dict[str, Any], it: dict[str, Any]) -> tuple[list[str], list[str]]:
+    failing = [c["id"] for c in _loop_checks(doc, "cmd") if it["results"].get(c["id"], {}).get("result") != "passed"]
+    unknown = []
+    for check in _loop_checks(doc, "observe"):
+        status = it["obs"].get(check["id"], {}).get("status")
+        if status == "failed":
+            failing.append(check["id"])
+        elif status != "passed":
+            unknown.append(check["id"])
+    return failing, unknown
+
+
+def _loop_deadline(doc: dict[str, Any]) -> datetime:
+    return _loop_parse_time(doc["contract"]["deadline"])
+
+
+def _loop_owner_go(doc: dict[str, Any], ids: list[str]) -> list[str]:
+    return [c["id"] for c in _loop_checks(doc, "observe") if c["owner_go"] and c["id"] in ids]
+
+
+def _loop_wait_expired(doc: dict[str, Any], it: dict[str, Any], now: datetime) -> bool:
+    failing, unknown = _loop_sets(doc, it)
+    if failing or not unknown or _loop_owner_go(doc, unknown):
+        return False
+    first = it["first_waiting"].get(str(doc["epoch"]))
+    if first is None:
+        return False
+    limit = doc["contract"]["budget"]["max_wait_min"]
+    return now - _loop_parse_time(first) > timedelta(minutes=limit)
+
+
+def _loop_counted(doc: dict[str, Any], it: dict[str, Any]) -> list[dict[str, Any]]:
+    """Complete iterations of the current epoch, always including `it`."""
+    return [
+        item for item in doc["iterations"]
+        if item is it or (item.get("closed") == "complete" and item["epoch"] == doc["epoch"])
+    ]
+
+
+def _loop_assess(doc: dict[str, Any], it: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Rules 11 to 14 on a complete iteration; applies what the verdict sets."""
+    budget = doc["contract"]["budget"]
+    failing, unknown = _loop_sets(doc, it)
+    flags: dict[str, Any] = {}
+    if _loop_wait_expired(doc, it, now):
+        doc["status"] = "stalled"
+        return {"verdict": "stalled", "reason": "wait_timeout", "failing": failing, "unknown": unknown}
+    if not failing and not unknown:
+        doc["status"] = "done"
+        doc["done_snapshot"] = it["start"]
+        return {"verdict": "done", "reason": None, "failing": [], "unknown": []}
+    if not failing:
+        if _loop_owner_go(doc, unknown):
+            return {"verdict": "blocked_owner", "reason": "owner_go", "failing": [], "unknown": unknown}
+        it["first_waiting"].setdefault(str(doc["epoch"]), _loop_iso(now))
+        return {"verdict": "waiting", "reason": None, "failing": [], "unknown": unknown}
+    counted = _loop_counted(doc, it)
+    target = sorted(failing)
+    same_fail = 0
+    for item in reversed(counted):
+        if sorted(_loop_sets(doc, item)[0]) != target:
+            break
+        same_fail += 1
+    visits = [item for item in counted if item["start"] == it["start"] and _loop_sets(doc, item)[0]]
+    exhausted_iterations = doc["iterations_used"] >= budget["max_iterations"]
+    if it.get("final") or exhausted_iterations or now >= _loop_deadline(doc):
+        doc["status"] = "budget_exhausted"
+        reason = "iterations" if exhausted_iterations else "deadline"
+        return {"verdict": "budget_exhausted", "reason": reason, "failing": failing, "unknown": unknown}
+    if len(visits) >= 3:
+        doc["status"] = "stalled"
+        return {"verdict": "stalled", "reason": "cycle", "failing": failing, "unknown": unknown}
+    if budget["ask_at"] > 0 and same_fail >= budget["ask_at"]:
+        if "no_progress" not in doc["blocks"]:
+            doc["blocks"].append("no_progress")
+        return {"verdict": "blocked_owner", "reason": "no_progress", "failing": failing, "unknown": unknown}
+    if len(visits) == 2:
+        flags["revisit"] = visits[0]["n"]
+    if same_fail == budget["reassess_at"]:
+        doc["need_note"] = True
+        return {"verdict": "reassess", "reason": None, "failing": failing, "unknown": unknown, "flags": flags}
+    return {"verdict": "continue", "reason": "failing", "failing": failing, "unknown": unknown, "flags": flags}
+
+
+def _loop_block_verdict(doc: dict[str, Any]) -> dict[str, Any] | None:
+    if doc.get("question"):
+        return {"verdict": "blocked_owner", "reason": "question", "question": doc["question"]["text"]}
+    for block in ("no_progress", "watch_unstable"):
+        if block in doc["blocks"]:
+            return {"verdict": "blocked_owner", "reason": block}
+    return None
+
+
+def _loop_record(doc: dict[str, Any], outcome: dict[str, Any], snapshot: str | None, now: datetime) -> None:
+    doc["verdict"] = {
+        "verdict": outcome["verdict"],
+        "reason": outcome.get("reason"),
+        "at": _loop_iso(now),
+        "snapshot": snapshot,
+        "iteration": doc["iterations"][-1]["n"] if doc["iterations"] else None,
+        "failing": list(outcome.get("failing", [])),
+        "unknown": list(outcome.get("unknown", [])),
+        "flags": dict(outcome.get("flags", {})),
+        "question": outcome.get("question"),
+    }
+
+
+def _loop_helper_command(doc: dict[str, Any], root: Path, verb: str, extra: str = "") -> str:
+    actor = doc["armed_by"]
+    head = f'"{sys.executable}" "{Path(__file__).resolve()}" loop {verb} --root "{root}"'
+    if verb in ("tick", "observe", "ask"):
+        head += f' --actor "{actor}"'
+    return head + (" " + extra if extra else "")
+
+
+def _loop_card(doc: dict[str, Any], root: Path) -> list[str]:
+    seconds = doc["contract"]["budget"]["tick_budget_s"] + LOOP_TICK_MARGIN_S
+    return [
+        f"allow each loop tick call {seconds} s: " + _loop_helper_command(doc, root, "tick", '[--note "<new hypothesis>"]'),
+        _loop_helper_command(doc, root, "status"),
+        _loop_helper_command(doc, root, "observe", '--check <id> --status passed|failed|pending --by "<who saw it>"'),
+        _loop_helper_command(doc, root, "ask", '--question "<question>"'),
+        "owner only: " + _loop_helper_command(
+            doc, root, "amend",
+            '--owner-said "<quote>" [--add-iterations N] [--until <time>] [--answer "<text>"] [--accept-protected] [--ignore <pattern>]',
+        ),
+        "owner only: " + _loop_helper_command(doc, root, "stop", '--reason "<text>"'),
+        "owner only: " + _loop_helper_command(doc, root, "arm", '--contract <file> --replace --owner-said "<quote>"'),
+    ]
+
+
+def _loop_goal_text(doc: dict[str, Any]) -> str:
+    return (
+        f"Work on loop {doc['loop_id']} (armed {doc['armed_sha256'][:8]}) with the project-harness helper. "
+        "The goal is met when the latest helper verdict line for this loop, printed by any loop command, reports done. "
+        "The goal cannot be met and work must stop when that line reports budget_exhausted, stalled or stopped, "
+        "or blocked_owner that the user has not answered yet, or when the assistant's last turn said it cannot "
+        "continue the loop without the user because a loop command failed and following its hint once did not help, "
+        "or its error said to ask the owner, or the call was not allowed, and the user has not answered yet."
+    )
+
+
+def _loop_verdict_line(doc: dict[str, Any], verdict: str, reason: str | None, failing: list[str], now: datetime) -> str:
+    budget = doc["contract"]["budget"]
+    left = max(0, int((_loop_deadline(doc) - now).total_seconds() // 60))
+    head = (
+        f"HARNESS-LOOP loop={doc['loop_id']} armed={doc['armed_sha256'][:8]} amends={int(doc['amends'])} "
+        f"verdict={verdict} reason={reason or '-'} iter={int(doc['iterations_used'])}/{int(budget['max_iterations'])} "
+        f"left={left}m failing="
+    )
+    ids = [item for item in failing if LOOP_CHECK_ID_RE.fullmatch(item)]
+    if not ids:
+        return head + "-"
+    for count in range(len(ids), 0, -1):
+        text = ",".join(ids[:count]) + (f",+{len(ids) - count}" if count < len(ids) else "")
+        if len(head) + len(text) <= 300:
+            return head + text
+    return head + f"+{len(ids)}"
+
+
+def _loop_next(doc: dict[str, Any], root: Path, outcome: dict[str, Any], now: datetime) -> str:
+    verdict, reason = outcome["verdict"], outcome.get("reason")
+    tick = _loop_helper_command(doc, root, "tick")
+    if verdict == "continue":
+        if reason == "pending":
+            return "Run again without changing anything: " + tick
+        if reason == "watch_unstable":
+            return "A watched file changed while the checks ran; keep the project still (or ask the owner to ignore generated files), then run: " + tick
+        if reason == "failing":
+            return "Fix the failing checks, then run: " + tick
+        return "Run: " + tick
+    if verdict == "reassess":
+        return (
+            "Stop editing this branch, reassess the assumptions, then run: "
+            + _loop_helper_command(doc, root, "tick", '--note "<new hypothesis>"')
+        )
+    if verdict == "waiting":
+        it = doc["iterations"][-1]
+        if _loop_wait_expired(doc, it, now):
+            return "The wait window is over; run: " + tick
+        first = it["first_waiting"].get(str(doc["epoch"]))
+        until = (_loop_parse_time(first) if first else now) + timedelta(minutes=doc["contract"]["budget"]["max_wait_min"])
+        unknown = ", ".join(outcome.get("unknown", []))
+        observe = _loop_helper_command(doc, root, "observe", '--check <id> --status passed|failed --by "<who saw it>"')
+        return (
+            f"Wait for {unknown} with a background command or host timer, not by repeating tick, until "
+            f"{_loop_iso(until)} (local {_loop_local(until)}). When the result arrives run: {observe}; "
+            f"if nothing arrives by then run: {tick}"
+        )
+    if verdict == "done":
+        return "Report the result; a finished loop supports locally_verified at most and handover rules still apply."
+    if verdict == "stopped":
+        return "Nothing: the loop was stopped."
+    if verdict == "blocked_owner" and reason == "changed_after_done":
+        return "The loop is finished and the project has changed since; a new check needs a new loop on the owner's word."
+    questions = {
+        "question": "The executor asked: " + str(outcome.get("question") or ""),
+        "owner_go": "May I run the owner-approved checks " + ", ".join(_loop_owner_go(doc, outcome.get("unknown", []))) + "?",
+        "protected_changed": "Protected files changed: " + ", ".join(outcome.get("paths", [])) + ". Should they be restored or accepted?",
+        "snapshot_too_large": "The watched files exceed the snapshot limits; which paths should the loop watch or ignore?",
+        "no_progress": "The same checks keep failing; how should I proceed?",
+        "watch_unstable": "Watched files change while the checks run; which generated files should the loop ignore?",
+        "contract_changed": "The loop contract was changed outside the helper; should a new loop be armed?",
+        "foreign_contract": "This loop belongs to another machine or directory; should a new loop be armed here?",
+        "orphan_process": f"A check process (pid {outcome.get('pid')}) from an interrupted tick is still running and cannot be identified; may it be stopped?",
+        "iterations": "The iteration budget is used up; add iterations or stop?",
+        "deadline": "The time budget is over; extend it or stop?",
+        "cycle": "The project returned to the same failing state three times; how should I proceed?",
+        "wait_timeout": "The awaited result did not arrive in time; what should I do?",
+    }
+    return f"{LOOP_ASK}: {questions.get(reason or '', 'How should I proceed?')}"
+
+
+def _loop_tails(paths: _LoopPaths, doc: dict[str, Any], failing: list[str]) -> list[dict[str, Any]]:
+    tails = []
+    cmd_ids = {c["id"] for c in _loop_checks(doc, "cmd")}
+    for check_id in [item for item in failing if item in cmd_ids][:LOOP_TAIL_CHECKS]:
+        path = paths.out / f"{check_id}.txt"
+        try:
+            paths.check_file(path)
+            with open(path, "rb") as stream:
+                size = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, size - 64 * 1024))
+                data = stream.read()
+        except (OSError, HarnessError):
+            continue
+        text = data.decode("utf-8", "replace")
+        lines = text.splitlines()[-LOOP_TAIL_LINES:]
+        text = "\n".join(lines)[-LOOP_TAIL_CHARS:]
+        tails.append({"check": check_id, "output": paths.rel(path), "tail": _loop_clean(text)})
+    return tails
+
+
+def _loop_report(
+    doc: dict[str, Any], paths: _LoopPaths, outcome: dict[str, Any], now: datetime, extra_flags: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    failing = list(outcome.get("failing", []))
+    unknown = list(outcome.get("unknown", []))
+    flags = dict(outcome.get("flags", {}))
+    flags.update(extra_flags or {})
+    report: dict[str, Any] = {
+        "verdict_line": _loop_verdict_line(doc, outcome["verdict"], outcome.get("reason"), failing, now),
+        "verdict": outcome["verdict"],
+        "reason": outcome.get("reason"),
+        "next": _loop_clean(_loop_next(doc, paths.root, outcome, now)),
+        "failing": failing,
+        "unknown": unknown,
+        "pending": list(outcome.get("pending", [])),
+        "flags": _loop_clean(flags),
+    }
+    if outcome.get("paths"):
+        report["paths"] = _loop_clean(_loop_few(outcome["paths"]))
+    it = doc["iterations"][-1] if doc["iterations"] else None
+    reporters = sorted({obs.get("by", "?") for obs in it["obs"].values()}) if it else []
+    report["evidence"] = (
+        {"level": "includes_reported", "reported_by": _loop_clean(reporters)} if reporters else {"level": "helper_run"}
+    )
+    report["tails"] = _loop_tails(paths, doc, failing)
+    return report
+
+
+# --- commands ----------------------------------------------------------------
+
+class _LoopCommand:
+    def __init__(self, root: Path, *, create: bool = False):
+        self.started = _loop_monotonic()
+        self.paths = _LoopPaths(root)
+        self.paths.check(create=create)
+        self.store = _LoopStore(self.paths)
+        self.lock = _LoopLock(self.paths)
+
+    def __enter__(self) -> "_LoopCommand":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.lock.release()
+
+    def need_loop_dir(self) -> None:
+        if _loop_lstat(self.paths.file) is None:
+            raise HarnessError("no loop in this root; ask the owner")
+
+    def load(self) -> tuple[bytes, dict[str, Any]]:
+        try:
+            raw, doc = self.store.load()
+        except _LoopUnreadable as exc:
+            raise HarnessError(f"{exc}; ask the owner") from exc
+        if raw is None or doc is None:
+            raise HarnessError("no loop in this root; ask the owner")
+        self.store.remember(raw, doc)
+        return raw, doc
+
+
+def _loop_settle(cmd: _LoopCommand, doc: dict[str, Any], *, write: bool = True) -> dict[str, Any]:
+    """Rule 4: clear the record of an unfinished run. Returns flags."""
+    run = doc.get("run")
+    if not run:
+        return {}
+    state = _loop_run_state(run)
+    if state == "orphan":
+        return {"orphan_pid": {"pid": run.get("pid"), "check": _loop_clean(run.get("check"))}}
+    if not write:
+        return {}
+    pgid = run.get("pgid")
+    if state == "ours":
+        if os.name == "nt":
+            _loop_taskkill(run["pid"])
+        elif pgid:
+            _loop_stop_group(pgid)
+    elif state == "gone" and os.name != "nt" and pgid and _loop_group_exists(pgid):
+        _loop_stop_group(pgid)
+    it = _loop_iteration(doc, run.get("iteration"))
+    if it is not None and it.get("closed") is None:
+        it["interrupted"][run["check"]] = it["interrupted"].get(run["check"], 0) + 1
+    doc["run"] = None
+    cmd.store.write(doc)
+    _loop_log(cmd.paths, {"event": "run_interrupted", "check": run.get("check"), "pid": run.get("pid"), "process": state})
+    return {"interrupted_run": run.get("check")}
+
+
+def _loop_terminal_outcome(doc: dict[str, Any], root: Path) -> tuple[dict[str, Any], Any]:
+    """Rule 5: repeat a final verdict; for done, check that nothing changed."""
+    snap = None
+    recorded = doc.get("verdict") or {"verdict": doc["status"]}
+    outcome = {
+        "verdict": recorded.get("verdict", doc["status"]),
+        "reason": recorded.get("reason"),
+        "failing": recorded.get("failing", []),
+        "unknown": recorded.get("unknown", []),
+        "flags": dict(recorded.get("flags", {})),
+    }
+    if doc["status"] == "done":
+        snap = _loop_snapshot(root, doc["contract"])
+        if snap.too_large or snap.digest != doc.get("done_snapshot"):
+            outcome = {"verdict": "blocked_owner", "reason": "changed_after_done", "failing": [], "unknown": []}
+    return outcome, snap
+
+
+def _loop_snapshot_gate(doc: dict[str, Any], snap: _LoopSnapshot) -> dict[str, Any] | None:
+    """Rule 7: limits and protected files."""
+    if snap.too_large:
+        return {"verdict": "blocked_owner", "reason": "snapshot_too_large", "failing": [], "unknown": [],
+                "flags": {"snapshot": snap.counts()}}
+    changed = _loop_protected_changes(doc["contract"], snap)
+    if changed:
+        return {"verdict": "blocked_owner", "reason": "protected_changed", "failing": [], "unknown": [],
+                "paths": changed, "flags": {"protected_changed": _loop_few(changed)}}
+    return None
+
+
+def _loop_actor(doc: dict[str, Any], actor: str) -> None:
+    if actor != doc["armed_by"]:
+        raise HarnessError(
+            f"this loop was armed by actor {doc['armed_by']!r}, not {actor!r}; another session owns it; ask the owner"
+        )
+
+
+def _loop_new_iteration(doc: dict[str, Any], start: str, final: bool) -> dict[str, Any]:
+    doc["iterations_used"] += 1
+    it = {
+        "n": doc["iterations_used"],
+        "epoch": doc["epoch"],
+        "start": start,
+        "final": final,
+        "closed": None,
+        "results": {},
+        "obs": {},
+        "interrupted": {},
+        "first_waiting": {},
+    }
+    doc["iterations"].append(it)
+    return it
+
+
+def _loop_unstable_outcome(doc: dict[str, Any], it: dict[str, Any], snap: _LoopSnapshot, before: dict[str, str]) -> dict[str, Any]:
+    budget = doc["contract"]["budget"]
+    it["closed"] = "unstable"
+    changed = _loop_changed_paths(before, snap.lines)
+    flags = {"watch_unstable": _loop_few(changed)}
+    index = doc["iterations"].index(it)
+    previous = doc["iterations"][index - 1] if index > 0 else None
+    if it.get("final") or doc["iterations_used"] >= budget["max_iterations"]:
+        doc["status"] = "budget_exhausted"
+        reason = "iterations" if doc["iterations_used"] >= budget["max_iterations"] else "deadline"
+        return {"verdict": "budget_exhausted", "reason": reason, "flags": flags}
+    if snap.too_large:
+        return {"verdict": "blocked_owner", "reason": "snapshot_too_large", "flags": {"snapshot": snap.counts()}}
+    if previous is not None and previous["epoch"] == doc["epoch"] and previous.get("closed") == "unstable":
+        if "watch_unstable" not in doc["blocks"]:
+            doc["blocks"].append("watch_unstable")
+        return {"verdict": "blocked_owner", "reason": "watch_unstable", "flags": flags}
+    return {"verdict": "continue", "reason": "watch_unstable", "flags": flags}
+
+
+def loop_tick(root: Path, actor: str, note: str | None = None) -> dict[str, Any]:
+    with _LoopCommand(root) as cmd:
+        cmd.need_loop_dir()
+        cmd.lock.acquire(required=True)
+        _raw, doc = cmd.load()
+        now = _loop_now()
+        integrity = _loop_integrity(doc, cmd.paths.root)
+        if integrity:
+            return _loop_report(doc, cmd.paths, {"verdict": "blocked_owner", "reason": integrity}, now)
+        _loop_actor(doc, actor)
+        flags = _loop_settle(cmd, doc)
+        if "orphan_pid" in flags and doc["status"] == "active":
+            pid = flags["orphan_pid"]["pid"]
+            return _loop_report(doc, cmd.paths, {"verdict": "blocked_owner", "reason": "orphan_process", "pid": pid}, now, flags)
+        if doc["status"] in LOOP_TERMINAL:
+            outcome, _snap = _loop_terminal_outcome(doc, cmd.paths.root)
+            return _loop_report(doc, cmd.paths, outcome, now, flags)
+        block = _loop_block_verdict(doc)
+        if block:
+            return _loop_report(doc, cmd.paths, block, now, flags)
+        snap = _loop_snapshot(cmd.paths.root, doc["contract"])
+        walk_max = snap.seconds
+        gate = _loop_snapshot_gate(doc, snap)
+        if gate:
+            return _loop_report(doc, cmd.paths, gate, now, flags)
+        added = _loop_protect_added(doc["contract"], snap)
+        if added:
+            flags["protect_added"] = _loop_few(added)
+        current = snap.digest
+        budget = doc["contract"]["budget"]
+        deadline_passed = now >= _loop_deadline(doc)
+        last = doc["iterations"][-1] if doc["iterations"] else None
+        start_new = False
+        if last is None:
+            start_new = True
+        elif last.get("closed") is None:
+            if last["start"] != current:
+                last["closed"] = "abandoned"
+                start_new = True
+        elif last["closed"] in ("unstable", "abandoned"):
+            start_new = True
+        else:
+            failing, _unknown = _loop_sets(doc, last)
+            if last["start"] != current or failing:
+                start_new = True
+            else:
+                outcome = _loop_assess(doc, last, now)
+                _loop_record(doc, outcome, current, now)
+                cmd.store.write(doc)
+                return _loop_report(doc, cmd.paths, outcome, now, flags)
+        if start_new:
+            if doc["iterations_used"] >= budget["max_iterations"]:
+                outcome = {"verdict": "budget_exhausted", "reason": "iterations"}
+            elif deadline_passed and doc.get("final_used"):
+                outcome = {"verdict": "budget_exhausted", "reason": "deadline"}
+            else:
+                outcome = None
+            if outcome is not None:
+                doc["status"] = "budget_exhausted"
+                _loop_record(doc, outcome, current, now)
+                cmd.store.write(doc)
+                return _loop_report(doc, cmd.paths, outcome, now, flags)
+            if doc.get("need_note") and not (note and note.strip()):
+                raise HarnessError(
+                    'the last verdict was reassess: write the new hypothesis and repeat the call with --note "<new hypothesis>"'
+                )
+            it = _loop_new_iteration(doc, current, deadline_passed)
+            if deadline_passed:
+                doc["final_used"] = True
+            doc["need_note"] = False
+            _loop_log(cmd.paths, {"event": "iteration", "n": it["n"], "final": it["final"], "note": note})
+        else:
+            it = last
+            if not it.get("final") and deadline_passed:
+                if not doc.get("final_used"):
+                    it["final"] = True
+                    doc["final_used"] = True
+                else:
+                    it["closed"] = "abandoned"
+                    doc["status"] = "budget_exhausted"
+                    outcome = {"verdict": "budget_exhausted", "reason": "deadline"}
+                    _loop_record(doc, outcome, current, now)
+                    cmd.store.write(doc)
+                    return _loop_report(doc, cmd.paths, outcome, now, flags)
+        before = dict(snap.lines)
+        first = True
+        tick_budget = float(budget["tick_budget_s"])
+        for check in _loop_checks(doc, "cmd"):
+            if check["id"] in it["results"]:
+                continue
+            if it["interrupted"].get(check["id"], 0) >= 2:
+                it["results"][check["id"]] = {"result": "error", "reason": "interrupted", "code": None}
+                continue
+            if not first:
+                remaining = tick_budget - (_loop_monotonic() - cmd.started) - walk_max
+                if float(check["timeout_s"]) > remaining:
+                    break
+            first = False
+            attempt = it["interrupted"].get(check["id"], 0) + 1
+            doc["run"] = {"check": check["id"], "iteration": it["n"], "attempt": attempt}
+            cmd.store.write(doc)
+
+            def started(pid: int, start: str | None, pgid: int | None) -> None:
+                doc["run"].update({"pid": pid, "start": start, "pgid": pgid})
+                cmd.store.write(doc)
+
+            result = _loop_execute(cmd.paths, check, started)
+            run_flags = result.pop("flags", [])
+            for flag in run_flags:
+                flags[flag] = True
+            after = _loop_snapshot(cmd.paths.root, doc["contract"])
+            walk_max = max(walk_max, after.seconds)
+            it["results"][check["id"]] = result
+            doc["run"] = None
+            if after.too_large or after.digest != it["start"]:
+                outcome = _loop_unstable_outcome(doc, it, after, before)
+                _loop_record(doc, outcome, after.digest, now)
+                cmd.store.write(doc)
+                _loop_log(cmd.paths, {"event": "verdict", "verdict": outcome["verdict"], "reason": outcome.get("reason")})
+                return _loop_report(doc, cmd.paths, outcome, now, flags)
+            if any(c["id"] not in it["results"] for c in _loop_checks(doc, "cmd")):
+                cmd.store.write(doc)
+        pending = [c["id"] for c in _loop_checks(doc, "cmd") if c["id"] not in it["results"]]
+        if pending:
+            outcome = {"verdict": "continue", "reason": "pending", "pending": pending}
+            _loop_record(doc, outcome, current, now)
+            cmd.store.write(doc)
+            return _loop_report(doc, cmd.paths, outcome, now, flags)
+        it["closed"] = "complete"
+        outcome = _loop_assess(doc, it, now)
+        _loop_record(doc, outcome, current, now)
+        cmd.store.write(doc)
+        _loop_log(cmd.paths, {"event": "verdict", "verdict": outcome["verdict"], "reason": outcome.get("reason")})
+        return _loop_report(doc, cmd.paths, outcome, now, flags)
+
+
+def loop_observe(
+    root: Path, actor: str, check_id: str, status: str, by: str,
+    evidence: str | None = None, note: str | None = None, owner_said: str | None = None,
+) -> dict[str, Any]:
+    with _LoopCommand(root) as cmd:
+        cmd.need_loop_dir()
+        cmd.lock.acquire(required=True)
+        _raw, doc = cmd.load()
+        now = _loop_now()
+        integrity = _loop_integrity(doc, cmd.paths.root)
+        if integrity:
+            return _loop_report(doc, cmd.paths, {"verdict": "blocked_owner", "reason": integrity}, now)
+        _loop_actor(doc, actor)
+        flags = _loop_settle(cmd, doc)
+        if "orphan_pid" in flags and doc["status"] == "active":
+            pid = flags["orphan_pid"]["pid"]
+            return _loop_report(doc, cmd.paths, {"verdict": "blocked_owner", "reason": "orphan_process", "pid": pid}, now, flags)
+        if doc["status"] in LOOP_TERMINAL:
+            raise HarnessError(f"the loop has a final verdict ({doc['status']}); nothing can be observed; ask the owner")
+        check = next((c for c in doc["contract"]["checks"] if c["id"] == check_id), None)
+        if check is None or check["kind"] != "observe":
+            raise HarnessError(f"{check_id!r} is not an observe check of this loop; see loop status")
+        if status not in ("passed", "failed", "pending"):
+            raise HarnessError("status must be passed, failed or pending")
+        if not by or not by.strip():
+            raise HarnessError("--by must name who saw the result")
+        if check["owner_go"] and not (owner_said and owner_said.strip()):
+            raise HarnessError("this check needs the owner's go: add --owner-said with the owner's words; ask the owner")
+        evidence_rel = None
+        if evidence is not None:
+            try:
+                evidence_rel, _path = _normalise_input_path(cmd.paths.root, evidence, "evidence")
+            except (HarnessError, OSError, ValueError) as exc:
+                raise HarnessError(f"--evidence must be an existing regular file inside the root: {exc}") from exc
+        block = _loop_block_verdict(doc)
+        if block:
+            return _loop_report(doc, cmd.paths, block, now, flags)
+        snap = _loop_snapshot(cmd.paths.root, doc["contract"])
+        gate = _loop_snapshot_gate(doc, snap)
+        if gate:
+            return _loop_report(doc, cmd.paths, gate, now, flags)
+        last = doc["iterations"][-1] if doc["iterations"] else None
+        if last is None or last.get("closed") != "complete" or last["start"] != snap.digest:
+            raise HarnessError("no finished iteration matches the current project state; call loop tick first")
+        if _loop_wait_expired(doc, last, now):
+            outcome = {"verdict": "stalled", "reason": "wait_timeout", "unknown": _loop_sets(doc, last)[1]}
+            doc["status"] = "stalled"
+            _loop_record(doc, outcome, snap.digest, now)
+            cmd.store.write(doc)
+            return _loop_report(doc, cmd.paths, outcome, now, flags)
+        if status == "pending":
+            last["obs"].pop(check_id, None)
+        else:
+            last["obs"][check_id] = {
+                "status": status, "by": by, "at": _loop_iso(now), "evidence": evidence_rel, "note": note,
+                "owner_said": owner_said,
+            }
+        outcome = _loop_assess(doc, last, now)
+        _loop_record(doc, outcome, snap.digest, now)
+        _loop_log(cmd.paths, {"event": "observe", "check": check_id, "status": status, "by": by, "note": note, "owner_said": owner_said})
+        cmd.store.write(doc)
+        return _loop_report(doc, cmd.paths, outcome, now, flags)
+
+
+def loop_ask(root: Path, actor: str, question: str) -> dict[str, Any]:
+    if not question or not question.strip():
+        raise HarnessError("--question must not be empty")
+    with _LoopCommand(root) as cmd:
+        cmd.need_loop_dir()
+        cmd.lock.acquire(required=True)
+        _raw, doc = cmd.load()
+        now = _loop_now()
+        integrity = _loop_integrity(doc, cmd.paths.root)
+        if integrity:
+            return _loop_report(doc, cmd.paths, {"verdict": "blocked_owner", "reason": integrity}, now)
+        _loop_actor(doc, actor)
+        flags = _loop_settle(cmd, doc)
+        if "orphan_pid" in flags and doc["status"] == "active":
+            pid = flags["orphan_pid"]["pid"]
+            return _loop_report(doc, cmd.paths, {"verdict": "blocked_owner", "reason": "orphan_process", "pid": pid}, now, flags)
+        if doc["status"] in LOOP_TERMINAL:
+            raise HarnessError(f"the loop has a final verdict ({doc['status']}); ask the owner directly")
+        doc["question"] = {"text": question, "at": _loop_iso(now)}
+        outcome = {"verdict": "blocked_owner", "reason": "question", "question": question}
+        _loop_record(doc, outcome, None, now)
+        _loop_log(cmd.paths, {"event": "ask", "question": question})
+        cmd.store.write(doc)
+        return _loop_report(doc, cmd.paths, outcome, now, flags)
+
+
+def loop_amend(
+    root: Path, actor: str, owner_said: str, *, add_iterations: int | None = None, until: str | None = None,
+    answer: str | None = None, accept_protected: bool = False, ignore: list[str] | None = None,
+) -> dict[str, Any]:
+    if not owner_said or not owner_said.strip():
+        raise HarnessError("amend needs --owner-said with the owner's words")
+    with _LoopCommand(root) as cmd:
+        cmd.need_loop_dir()
+        cmd.lock.acquire(required=True)
+        _raw, doc = cmd.load()
+        now = _loop_now()
+        integrity = _loop_integrity(doc, cmd.paths.root)
+        if integrity:
+            raise HarnessError(f"the loop contract cannot be amended ({integrity}); only a new loop can replace it; ask the owner")
+        flags = _loop_settle(cmd, doc)
+        if doc["status"] in ("done", "stopped"):
+            raise HarnessError(f"a {doc['status']} loop cannot be amended; a new loop is needed; ask the owner")
+        contract = doc["contract"]
+        before_hash = _loop_contract_hash(doc)
+        if add_iterations is not None:
+            if add_iterations < 1:
+                raise HarnessError("--add-iterations must be at least 1")
+            contract["budget"]["max_iterations"] += add_iterations
+        if until is not None:
+            deadline = _loop_parse_until(until, now)
+            contract["deadline"] = _loop_iso(deadline)
+            contract["budget"].pop("minutes", None)
+            contract["budget"]["until"] = contract["deadline"]
+            doc["final_used"] = False
+            if doc["iterations"]:
+                doc["iterations"][-1]["final"] = False
+        for pattern in ignore or []:
+            if not pattern.strip():
+                raise HarnessError("--ignore needs a pattern")
+            contract["ignore"].append(pattern.replace("\\", "/"))
+        if accept_protected:
+            snap = _loop_snapshot(cmd.paths.root, contract)
+            if snap.too_large:
+                raise HarnessError("the snapshot exceeds its limits; protected files cannot be accepted; ask the owner")
+            contract["protected"] = _loop_protected_records(contract, snap)
+        if doc["status"] == "budget_exhausted":
+            missing = []
+            if doc["iterations_used"] >= contract["budget"]["max_iterations"]:
+                missing.append("--add-iterations")
+            if now >= _loop_deadline(doc):
+                missing.append("--until")
+            if missing:
+                raise HarnessError("the budget is still exhausted; the owner's amend also needs " + " and ".join(missing))
+        if doc["status"] in ("budget_exhausted", "stalled"):
+            doc["status"] = "active"
+        doc["epoch"] += 1
+        doc["amends"] += 1
+        if doc.get("question"):
+            doc["answer"] = {"question": doc["question"]["text"], "text": answer, "at": _loop_iso(now)}
+        elif answer is not None:
+            doc["answer"] = {"question": None, "text": answer, "at": _loop_iso(now)}
+        doc["question"] = None
+        doc["blocks"] = []
+        doc["need_note"] = False
+        if _loop_contract_hash(doc) != before_hash:
+            doc["contract_sha256"] = _loop_contract_hash(doc)
+        outcome = {"verdict": "continue", "reason": "amended"}
+        _loop_record(doc, outcome, None, now)
+        _loop_log(cmd.paths, {
+            "event": "amend", "actor": actor, "owner_said": owner_said, "add_iterations": add_iterations,
+            "until": until, "answer": answer, "accept_protected": accept_protected, "ignore": ignore or [],
+        })
+        cmd.store.write(doc)
+        return _loop_report(doc, cmd.paths, outcome, now, flags)
+
+
+def _loop_status_report(doc: dict[str, Any], paths: _LoopPaths, now: datetime, flags: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Everything loop status prints, without writing or stopping anything."""
+    flags = dict(flags or {})
+    root = paths.root
+    run = doc.get("run")
+    if run:
+        flags["unfinished_run"] = _loop_clean(run.get("check"))
+    integrity = _loop_integrity(doc, root)
+    outcome: dict[str, Any] | None = None
+    snap = None
+    if integrity:
+        outcome = {"verdict": "blocked_owner", "reason": integrity}
+    if outcome is None and run and doc["status"] == "active" and _loop_run_state(run) == "orphan":
+        outcome = {"verdict": "blocked_owner", "reason": "orphan_process", "pid": run.get("pid")}
+        flags["orphan_pid"] = {"pid": run.get("pid"), "check": _loop_clean(run.get("check"))}
+    if outcome is None and doc["status"] in LOOP_TERMINAL:
+        outcome, snap = _loop_terminal_outcome(doc, root)
+    if outcome is None:
+        outcome = _loop_block_verdict(doc)
+    if outcome is None:
+        snap = _loop_snapshot(root, doc["contract"])
+        outcome = _loop_snapshot_gate(doc, snap)
+    if outcome is None:
+        recorded = doc.get("verdict")
+        if recorded is None:
+            outcome = {"verdict": "continue", "reason": "armed"}
+        else:
+            outcome = {key: recorded.get(key) for key in ("verdict", "reason", "failing", "unknown", "flags", "question")}
+            outcome["flags"] = dict(recorded.get("flags") or {})
+            flags["verdict_at"] = recorded.get("at")
+            if recorded.get("snapshot") and snap is not None and (snap.too_large or snap.digest != recorded["snapshot"]):
+                flags["stale"] = True
+    report = _loop_report(doc, paths, outcome, now, flags)
+    contract = doc["contract"]
+    deadline = _loop_deadline(doc)
+    report["loop"] = {
+        "loop_id": doc["loop_id"],
+        "armed": doc["armed_sha256"][:8],
+        "status": doc["status"],
+        "goal": _loop_clean(contract["goal"]),
+        "checks": _loop_clean(_loop_view_checks(contract)),
+        "watch": _loop_clean(_loop_few(contract["watch"])),
+        "protect": _loop_clean(_loop_few(contract["protect"])),
+        "ignore": _loop_clean(_loop_few(contract["ignore"])),
+        "protected_files": len(contract["protected"]),
+        "autonomy": _loop_clean(contract["autonomy"]),
+    }
+    report["budget"] = {
+        "iterations_used": doc["iterations_used"],
+        "max_iterations": contract["budget"]["max_iterations"],
+        "deadline_utc": _loop_iso(deadline),
+        "deadline_local": _loop_local(deadline),
+        "minutes_left": max(0, int((deadline - now).total_seconds() // 60)),
+    }
+    report["commands"] = _loop_clean(_loop_card(doc, root))
+    report["goal_text"] = _loop_goal_text(doc)
+    return report
+
+
+def _loop_view_checks(contract: dict[str, Any]) -> list[dict[str, Any]]:
+    view = []
+    for check in contract["checks"]:
+        if check["kind"] == "observe":
+            view.append({"id": check["id"], "kind": "observe", "owner_go": check["owner_go"]})
+        else:
+            view.append({
+                "id": check["id"], "kind": "cmd", "argv": list(check["argv"]), "executable": check["exe"],
+                "inside_root": check["exe_inside_root"], "cwd": check["cwd"], "timeout_s": check["timeout_s"],
+                "env": _loop_mask_env(check["env"]),
+            })
+    return view
+
+
+def loop_status(root: Path) -> dict[str, Any]:
+    paths = _LoopPaths(root)
+    paths.check(create=False)
+    store = _LoopStore(paths)
+    try:
+        raw, doc = store.load()
+    except _LoopUnreadable as exc:
+        raise HarnessError(f"{exc}; ask the owner") from exc
+    if doc is None:
+        return {"loop": None}
+    return _loop_status_report(doc, paths, _loop_now())
+
+
+def _loop_rewrite(cmd: _LoopCommand, doc: dict[str, Any], apply, recheck: str) -> dict[str, Any] | None:
+    """Write a stop or replacement that must survive a racing writer.
+
+    apply(doc) changes the freshly read document and returns False when there
+    is nothing to change any more. Returns the document that stayed on disk.
+    """
+    loop_id = doc["loop_id"]
+    for _attempt in range(LOOP_WRITE_ATTEMPTS):
+        try:
+            if apply(doc) is False:
+                return None
+            cmd.store.write(doc)
+        except LoopConflictError:
+            raw, fresh = cmd.store.load()
+            if fresh is None or fresh["loop_id"] != loop_id:
+                raise HarnessError(f"the loop was replaced while {recheck} ran; run loop status")
+            cmd.store.remember(raw, fresh)
+            doc = fresh
+            continue
+        ours = doc["write_id"]
+        _loop_sleep(LOOP_RECHECK_S)
+        raw, fresh = cmd.store.load()
+        if fresh is not None and fresh["loop_id"] == loop_id and fresh["write_id"] == ours:
+            return fresh
+        if fresh is None or fresh["loop_id"] != loop_id:
+            raise HarnessError(f"the loop was replaced while {recheck} ran; run loop status")
+        cmd.store.remember(raw, fresh)
+        doc = fresh
+    raise HarnessError(f"{recheck} was overwritten three times by another command; run loop status")
+
+
+def loop_stop(root: Path, actor: str, reason: str) -> dict[str, Any]:
+    if not reason or not reason.strip():
+        raise HarnessError("--reason must not be empty")
+    with _LoopCommand(root) as cmd:
+        cmd.need_loop_dir()
+        cmd.lock.acquire(required=False)
+        _raw, doc = cmd.load()
+        now = _loop_now()
+        flags: dict[str, Any] = {}
+        integrity = _loop_integrity(doc, cmd.paths.root)
+        if integrity:
+            run = doc.get("run")
+            if run and run.get("pid") is not None:
+                flags["orphan_pid"] = {"pid": run.get("pid"), "check": _loop_clean(run.get("check"))}
+        else:
+            flags = _loop_settle(cmd, doc)
+        if doc["status"] in LOOP_TERMINAL:
+            return _loop_status_report(doc, cmd.paths, now, flags)
+
+        def apply(current: dict[str, Any]) -> bool:
+            if current["status"] in LOOP_TERMINAL:
+                return False
+            current["status"] = "stopped"
+            _loop_record(current, {"verdict": "stopped", "reason": None}, None, now)
+            return True
+
+        _loop_log(cmd.paths, {"event": "stop", "actor": actor, "reason": reason})
+        kept = _loop_rewrite(cmd, doc, apply, "loop stop")
+        if kept is None:
+            _raw, fresh = cmd.store.load()
+            return _loop_status_report(fresh, cmd.paths, now, flags)
+        return _loop_report(kept, cmd.paths, {"verdict": "stopped", "reason": None}, now, flags)
+
+
+def loop_arm(root: Path, actor: str, contract_path: Path, replace: bool = False, owner_said: str | None = None) -> dict[str, Any]:
+    try:
+        candidate = json.loads(Path(contract_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HarnessError(f"cannot read the contract file: {exc}") from exc
+    with _LoopCommand(root, create=True) as cmd:
+        # The loop folder never exists without its .gitignore for long.
+        if _loop_lstat(cmd.paths.gitignore) is None:
+            _loop_put_bytes(cmd.paths, cmd.paths.gitignore, b"*\n")
+        cmd.lock.acquire(required=True)
+        now = _loop_now()
+        notes: list[str] = []
+        flags: dict[str, Any] = {}
+        previous = None
+        try:
+            raw, previous = cmd.store.load()
+            unreadable = False
+        except _LoopUnreadable:
+            raw = cmd.store.read_bytes()
+            unreadable = True
+        owner_words = bool(owner_said and owner_said.strip())
+        if raw is not None:
+            if not replace:
+                raise HarnessError("a loop already exists in this root; replacing it needs the owner's word; ask the owner")
+            integrity = None if unreadable or previous is None else _loop_integrity(previous, cmd.paths.root)
+            needs_words = unreadable or integrity is not None or previous["status"] != "done"
+            if needs_words and not owner_words:
+                raise HarnessError("replacing this loop needs --owner-said with the owner's words; ask the owner")
+            if previous is not None and integrity is None:
+                cmd.store.remember(raw, previous)
+                flags.update(_loop_settle(cmd, previous))
+                raw = cmd.store.read_bytes()
+                previous = _loop_parse(raw) if raw is not None else None
+            elif previous is not None and previous.get("run") and previous["run"].get("pid") is not None:
+                flags["orphan_pid"] = {"pid": previous["run"]["pid"], "check": _loop_clean(previous["run"].get("check"))}
+        cmd.store.remember(raw, previous)
+        contract = _loop_prepare_contract(cmd.paths.root, candidate, now, notes)
+        snap = _loop_snapshot(cmd.paths.root, contract)
+        if snap.too_large:
+            raise HarnessError(
+                f"the snapshot exceeds {LOOP_MAX_FILES} files or {LOOP_MAX_BYTES // (1024 * 1024)} MB "
+                f"(stopped at {snap.files} files, {snap.bytes} bytes); narrow watch"
+            )
+        contract["protected"] = _loop_protected_records(contract, snap)
+        doc: dict[str, Any] = {
+            "schema_version": LOOP_SCHEMA,
+            "loop_id": "L-" + secrets.token_hex(4),
+            "armed_at": _loop_iso(now),
+            "armed_by": actor,
+            "binding": _loop_binding(cmd.paths.root),
+            "contract": contract,
+        }
+        doc["contract_sha256"] = _loop_contract_hash(doc)
+        doc["armed_sha256"] = doc["contract_sha256"]
+        doc.update({
+            "status": "active", "iterations_used": 0, "epoch": 0, "amends": 0, "iterations": [],
+            "question": None, "answer": None, "blocks": [], "final_used": False, "need_note": False,
+            "run": None, "verdict": None, "done_snapshot": None, "revision": 0, "write_id": "",
+        })
+        old_id = previous["loop_id"] if previous is not None else None
+        for _attempt in range(LOOP_WRITE_ATTEMPTS):
+            cmd.store.verify()
+            if raw is not None:
+                name = f"{old_id}.json" if old_id else f"unreadable-{now.strftime('%Y%m%dT%H%M%SZ')}.json"
+                _loop_put_bytes(cmd.paths, cmd.paths.archive / name, raw)
+            _loop_log(cmd.paths, {
+                "event": "arm", "loop_id": doc["loop_id"], "actor": actor, "replaced": old_id or ("unreadable" if raw is not None else None),
+                "owner_said": owner_said,
+            })
+            doc["revision"] = 0
+            cmd.store.write(doc)
+            ours = doc["write_id"]
+            _loop_sleep(LOOP_RECHECK_S)
+            current = cmd.store.read_bytes()
+            try:
+                fresh = _loop_parse(current) if current is not None else None
+            except _LoopUnreadable:
+                fresh = None
+            if fresh is not None and fresh["loop_id"] == doc["loop_id"] and fresh["write_id"] == ours:
+                break
+            if not replace or fresh is None or old_id is None or fresh["loop_id"] != old_id:
+                raise HarnessError("another loop was written to this root at the same moment; run loop status")
+            raw, previous = current, fresh
+            cmd.store.remember(raw, previous)
+        else:
+            raise HarnessError("the new loop was overwritten three times by another command; run loop status")
+        if snap.seconds > LOOP_SLOW_WALK_S:
+            flags["slow_walk"] = "the snapshot walk took longer than 5 s; narrow watch"
+        view_contract = _loop_view_checks(contract)
+        deadline = _loop_deadline(doc)
+        return {
+            "armed": {"loop_id": doc["loop_id"], "armed": doc["armed_sha256"][:8]},
+            "goal": _loop_clean(contract["goal"]),
+            "checks": _loop_clean(view_contract),
+            "watch": _loop_clean(_loop_few(contract["watch"])),
+            "protect": _loop_clean(_loop_few(contract["protect"])),
+            "ignore": _loop_clean(_loop_few(contract["ignore"])),
+            "notes": _loop_clean(notes),
+            "budget": {
+                **{key: value for key, value in contract["budget"].items() if key != "until"},
+                "deadline_utc": _loop_iso(deadline),
+                "deadline_local": _loop_local(deadline),
+            },
+            "autonomy": _loop_clean(contract["autonomy"]),
+            "protected_files": len(contract["protected"]),
+            "snapshot": snap.counts(),
+            "flags": _loop_clean(flags),
+            "commands": _loop_clean(_loop_card(doc, cmd.paths.root)),
+            "goal_text": _loop_goal_text(doc),
+            "next": "Show this contract to the owner and wait for their yes before the first loop tick.",
+        }
+
+
+def run_loop_command(args: argparse.Namespace) -> dict[str, Any]:
+    verb = args.loop_command
+    try:
+        if verb == "arm":
+            return loop_arm(args.root, args.actor, args.contract, args.replace, args.owner_said)
+        if verb == "tick":
+            return loop_tick(args.root, args.actor, args.note)
+        if verb == "observe":
+            return loop_observe(
+                args.root, args.actor, args.check, args.status, args.by, args.evidence, args.note, args.owner_said
+            )
+        if verb == "ask":
+            return loop_ask(args.root, args.actor, args.question)
+        if verb == "amend":
+            return loop_amend(
+                args.root, args.actor, args.owner_said, add_iterations=args.add_iterations, until=args.until,
+                answer=args.answer, accept_protected=args.accept_protected, ignore=args.ignore,
+            )
+        if verb == "stop":
+            return loop_stop(args.root, args.actor, args.reason)
+        return loop_status(args.root)
+    except _LoopUnreadable as exc:
+        raise HarnessError(f"{exc}; ask the owner") from exc
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
+        raise HarnessError(f"loop.json is damaged ({type(exc).__name__}); ask the owner") from exc
+
+
+def _loop_parser(subcommands: argparse._SubParsersAction) -> None:
+    loop = subcommands.add_parser("loop", help="loop until verified")
+    verbs = loop.add_subparsers(dest="loop_command", required=True)
+    arm = verbs.add_parser("arm")
+    arm.add_argument("--contract", type=Path, required=True)
+    arm.add_argument("--replace", action="store_true")
+    arm.add_argument("--owner-said")
+    tick = verbs.add_parser("tick")
+    tick.add_argument("--note")
+    observe = verbs.add_parser("observe")
+    observe.add_argument("--check", required=True)
+    observe.add_argument("--status", required=True, choices=("passed", "failed", "pending"))
+    observe.add_argument("--by", required=True)
+    observe.add_argument("--evidence")
+    observe.add_argument("--note")
+    observe.add_argument("--owner-said")
+    ask = verbs.add_parser("ask")
+    ask.add_argument("--question", required=True)
+    amend = verbs.add_parser("amend")
+    amend.add_argument("--owner-said", required=True)
+    amend.add_argument("--add-iterations", type=int)
+    amend.add_argument("--until")
+    amend.add_argument("--answer")
+    amend.add_argument("--accept-protected", action="store_true")
+    amend.add_argument("--ignore", action="append")
+    stop = verbs.add_parser("stop")
+    stop.add_argument("--reason", required=True)
+    verbs.add_parser("status")
+    for sub in (arm, tick, observe, ask, amend, stop, verbs.choices["status"]):
+        sub.add_argument("--root", type=Path, required=True)
+        sub.add_argument("--actor", default="primary")
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", action="version", version="project-harness helper schema 2.0")
@@ -1398,6 +3762,8 @@ def _parser() -> argparse.ArgumentParser:
     migrate = subcommands.add_parser("migrate")
     migrate.add_argument("--root", type=Path, required=True)
     migrate.add_argument("--target-version", required=True)
+
+    _loop_parser(subcommands)
     return parser
 
 
@@ -1444,6 +3810,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "migrate":
             payload = migrate_project(args.root, args.target_version)
+        elif args.command == "loop":
+            payload = run_loop_command(args)
         else:
             candidate = _load_candidate(args.candidate)
             payload = apply_candidate(args.root, candidate, args.expected_revision, args.actor)
