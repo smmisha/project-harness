@@ -75,12 +75,57 @@
   "regressions_reproduced_before_fix": "Each fix has tests that failed on the 2.0.6 helper and pass on 2.0.7: apply and status under PYTHONIOENCODING=cp1251 exited 1 with UnicodeEncodeError; record-check accepted a passed check whose evidence file did not exist; a lock left by an exited writer could not be removed by any command.",
   "behavioral_evidence": "No model-behavior evaluation was performed for 2.0.7. SKILL.md is unchanged from 2.0.6.",
   "unverified": [
-    "macOS: no local run; the CI workflow added in 2.0.7 had not run when this report was written",
-    "Native Linux outside WSL2",
-    "Python 3.10 and 3.15: no local run; both are configured only in the CI workflow",
+    "Linux outside WSL2 on a local machine (only the Ubuntu CI runner)",
     "Model behavior with 2.0.6 or 2.0.7 instructions",
     "Host-specific compatibility of 2.0.7"
   ],
   "verified_at_utc": "2026-12-11T12:48:45.142630Z",
-  "independent_review": "A separate agent reviewed both diffs against the release brief. Findings fixed before this report: evidence references the platform cannot represent (for example 'tests/test_x.py::test_y' on Windows) now become release issues instead of an OSError; out-of-range pids and locks without a host are reported as not abandoned; ctypes is imported only on Windows."
+  "independent_review": "A separate agent reviewed both diffs against the release brief. Findings fixed before this report: evidence references the platform cannot represent (for example 'tests/test_x.py::test_y' on Windows) now become release issues instead of an OSError; out-of-range pids and locks without a host are reported as not abandoned; ctypes is imported only on Windows.",
+  "ci_runs_after_merge": {
+    "run_url": "https://github.com/smmisha/project-harness/actions/runs/48788097558",
+    "event": "push",
+    "branch": "main",
+    "head_sha": "4a4d96a5df7f5e6251968503c3dbbd5a8775ad02",
+    "conclusion": "success",
+    "command": "python -m unittest discover -s tests -v",
+    "jobs": [
+      {
+        "runner": "windows-latest",
+        "python": "3.10.11",
+        "tests_run": 85,
+        "result": "OK"
+      },
+      {
+        "runner": "windows-latest",
+        "python": "3.15.2",
+        "tests_run": 85,
+        "result": "OK"
+      },
+      {
+        "runner": "ubuntu-latest",
+        "python": "3.10.22",
+        "tests_run": 85,
+        "result": "OK"
+      },
+      {
+        "runner": "ubuntu-latest",
+        "python": "3.15.2",
+        "tests_run": 85,
+        "result": "OK"
+      },
+      {
+        "runner": "macos-latest",
+        "python": "3.10.11",
+        "tests_run": 85,
+        "result": "OK"
+      },
+      {
+        "runner": "macos-latest",
+        "python": "3.15.2",
+        "tests_run": 85,
+        "result": "OK"
+      }
+    ],
+    "note": "Recorded after the v2.0.7 tag; the archive and its hashes are unchanged."
+  }
 }
