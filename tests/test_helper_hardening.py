@@ -303,13 +303,8 @@ class AbandonedLockTests(unittest.TestCase):
             root = Path(temp_dir)
             init_project(root, "Example", "2.0.7")
             lock_path = root / ".harness/.lock"
-            lock = {
-                "owner": "running-writer",
-                "pid": os.getpid(),
-                "host": __import__("socket").gethostname(),
-                "created_at": "2026-12-11T10:00:00Z",
-                "nonce": "f" * 32,
-            }
+            lock = leave_lock_from_exited_process(root)
+            lock.update(owner="running-writer", pid=os.getpid(), nonce="f" * 32)
             lock_path.write_text(json.dumps(lock), encoding="utf-8")
 
             status = json.loads(run_helper("lock-status", "--root", str(root)).stdout)
@@ -329,6 +324,45 @@ class AbandonedLockTests(unittest.TestCase):
             last = json.loads((root / ".harness/events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
             self.assertEqual((last["kind"], last["previous_status"]), ("lock_cleared", "forced"))
             self.assertEqual(last["references"], [lock["nonce"]])
+
+    def test_lock_records_its_process_table(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            init_project(root, "Example", "2.0.8")
+            lock = leave_lock_from_exited_process(root)
+            self.assertIsInstance(lock.get("process_table"), str)
+            self.assertTrue(lock["process_table"])
+            status = json.loads(run_helper("lock-status", "--root", str(root)).stdout)
+            self.assertIs(status["same_process_table"], True)
+            self.assertEqual(status["local_process_table"], lock["process_table"])
+
+    def test_dead_pid_in_another_or_unknown_process_table_is_not_abandoned(self) -> None:
+        # WSL and Windows report the same host name but keep separate process
+        # tables: a pid missing here says nothing about a process over there.
+        for variant in ("foreign", "missing", "not-a-string"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                init_project(root, "Example", "2.0.8")
+                lock = leave_lock_from_exited_process(root)
+                if variant == "foreign":
+                    lock["process_table"] = "linux:pid:[1]" if os.name == "nt" else "windows"
+                elif variant == "missing":
+                    lock.pop("process_table", None)
+                else:
+                    lock["process_table"] = 7
+                lock_path = root / ".harness/.lock"
+                lock_path.write_text(json.dumps(lock), encoding="utf-8")
+
+                status = json.loads(run_helper("lock-status", "--root", str(root)).stdout)
+                self.assertIs(status["same_host"], True)
+                self.assertIsNone(status["owner_alive"])
+                self.assertIs(status["abandoned"], False)
+                self.assertIsNot(status.get("same_process_table"), True)
+
+                refused = run_helper("clear-lock", "--root", str(root), "--nonce", lock["nonce"])
+                self.assertEqual(refused.returncode, 2)
+                self.assertIn("process table", json.loads(refused.stderr)["message"])
+                self.assertTrue(lock_path.exists())
 
     def test_lock_from_another_host_is_not_abandoned(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

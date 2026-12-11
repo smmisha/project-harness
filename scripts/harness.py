@@ -738,6 +738,9 @@ def acquire_lock(root: Path, owner: str) -> str:
         "created_at": utc_now(),
         "nonce": token,
     }
+    process_table = process_table_id()
+    if process_table is not None:
+        payload["process_table"] = process_table
     try:
         with lock_path.open("x", encoding="utf-8", newline="\n") as stream:
             json.dump(payload, stream, ensure_ascii=False, indent=2)
@@ -759,6 +762,26 @@ def release_lock(root: Path, token: str) -> None:
     if payload.get("nonce") != token:
         raise ConflictError("state lock belongs to another writer")
     lock_path.unlink()
+
+
+def process_table_id() -> str | None:
+    """Name the process table that this process's pid belongs to.
+
+    WSL and Windows report the same host name but number their processes
+    separately, as do containers and other pid namespaces. A pid can only be
+    looked up in the table it came from. None means the table cannot be named
+    on this platform, and then no lock is ever treated as abandoned.
+    """
+    if os.name == "nt":
+        return "windows"
+    if sys.platform == "darwin":
+        return "darwin"
+    if sys.platform.startswith("linux"):
+        try:
+            return "linux:" + os.readlink("/proc/self/ns/pid")
+        except OSError:
+            return None
+    return None
 
 
 def _process_alive(pid: object) -> bool | None:
@@ -809,8 +832,9 @@ def _process_alive(pid: object) -> bool | None:
 def inspect_lock(root: Path) -> dict[str, Any]:
     """Describe the state lock without changing it.
 
-    A lock is abandoned only when it was written on this host and its owner
-    process no longer exists. Age alone never makes a lock abandoned.
+    A lock is abandoned only when it was written on this host, in the same
+    process table as this process, and its owner process no longer exists
+    there. Age alone never makes a lock abandoned.
     """
     lock_path = _harness_dir(root) / ".lock"
     try:
@@ -827,13 +851,21 @@ def inspect_lock(root: Path) -> dict[str, Any]:
             "readable": False,
             "content_sha256": hashlib.sha256(raw).hexdigest(),
             "same_host": None,
+            "same_process_table": None,
+            "local_process_table": process_table_id(),
             "owner_alive": None,
             "abandoned": False,
             "age_seconds": None,
         }
     host = lock.get("host")
     same_host = host.casefold() == socket.gethostname().casefold() if isinstance(host, str) else None
-    owner_alive = _process_alive(lock.get("pid")) if same_host else None
+    local_table = process_table_id()
+    lock_table = lock.get("process_table")
+    if not isinstance(lock_table, str) or not lock_table or local_table is None:
+        same_process_table = None  # written by helper 2.0.7 or older, or not identifiable here
+    else:
+        same_process_table = lock_table == local_table
+    owner_alive = _process_alive(lock.get("pid")) if same_host and same_process_table else None
     age_seconds = None
     created_at = lock.get("created_at")
     if _is_datetime(created_at):
@@ -844,8 +876,10 @@ def inspect_lock(root: Path) -> dict[str, Any]:
         "lock": lock,
         "readable": True,
         "same_host": same_host,
+        "same_process_table": same_process_table,
+        "local_process_table": local_table,
         "owner_alive": owner_alive,
-        "abandoned": same_host is True and owner_alive is False,
+        "abandoned": same_host is True and same_process_table is True and owner_alive is False,
         "age_seconds": age_seconds,
     }
 
@@ -868,6 +902,13 @@ def clear_lock(root: Path, nonce: str, actor: str, force: bool = False) -> dict[
     if not force and not described["abandoned"]:
         if described["same_host"] is False:
             reason = "the lock was written on another host"
+        elif described["readable"] and described["same_process_table"] is False:
+            reason = "the lock was written in another process table (for example WSL versus Windows)"
+        elif described["readable"] and described["same_process_table"] is None and described["same_host"]:
+            reason = (
+                "the lock does not name a process table this helper can compare "
+                "(it was written by helper 2.0.7 or older, or the table cannot be identified here)"
+            )
         elif described["owner_alive"] is True:
             reason = "its owner process is still running"
         else:

@@ -1,10 +1,28 @@
 # Project Harness
 
-Project Harness is a portable Agent Skill for planning, executing, continuing, recovering, verifying, and handing over multi-step projects. This repository contains the installable `2.0.7` Skill and its verified archive.
+Project Harness is a portable Agent Skill for planning, executing, continuing, recovering, verifying, and handing over multi-step projects. This repository contains the installable `2.0.8` Skill and its verified archive.
 
-`2.0.7` changes only the optional `scripts/harness.py` helper, the helper section of
-[`references/state-recovery.md`](references/state-recovery.md), and the public tests. `SKILL.md` is unchanged
-from 2.0.6, and the state, check, and event schemas are unchanged.
+`2.0.8` fixes one defect in the optional `scripts/harness.py` helper and updates the lock section of
+[`references/state-recovery.md`](references/state-recovery.md). `SKILL.md` and the state, check, and event
+schemas are unchanged from 2.0.7.
+
+- **Locks across Windows and WSL.** In 2.0.7, `clear-lock` without `--force` could remove a lock that a
+  running process still held, when that process ran on the other side of Windows and WSL. Both report the same
+  host name but number their processes separately, so the helper looked up the owner's pid in the wrong process
+  table, found nothing, and called the lock abandoned; the owner then failed with "state lock disappeared before
+  release". A new lock now records its process table (`process_table`), and `lock-status` adds
+  `same_process_table` and `local_process_table`. A lock counts as abandoned only when it was written on this
+  host, in this process table, and its owner pid no longer exists there. A lock from another process table, or
+  one without the field (written by 2.0.7 or older), reports `owner_alive: null` and `abandoned: false`, and
+  `clear-lock` refuses it without `--force` and names the reason. Existing `lock-status` keys keep their
+  meaning, and older helpers read the new lock file unchanged. Two different computers with the same host name
+  that share the project folder still cannot be told apart.
+
+## Earlier changes
+
+`2.0.7` changed only the optional `scripts/harness.py` helper, the helper section of
+[`references/state-recovery.md`](references/state-recovery.md), and the public tests. `SKILL.md` was unchanged
+from 2.0.6, and the state, check, and event schemas were unchanged.
 
 - **Console output.** Every helper command now prints JSON with non-ASCII characters escaped. Before, a state
   containing a character outside the console code page (for example `→` on a Windows cp1251 console)
@@ -18,15 +36,14 @@ from 2.0.6, and the state, check, and event schemas are unchanged.
   validating.
 - **Abandoned locks.** `lock-status` now also reports the lock's age, whether it was written on this host, and
   whether its owner process still runs. A lock counts as abandoned only when it was written on this host and
-  that process no longer exists; age alone never does. The new `clear-lock --nonce <nonce>` removes only such a
+  that process no longer exists; age alone never does. Across Windows and WSL this rule was wrong; see
+  2.0.8. The new `clear-lock --nonce <nonce>` removes only such a
   lock, compares the nonce again just before removal, and records a `lock_cleared` event. `clear-lock --force`
   with the exact nonce (or, for an unreadable lock, the content hash that `lock-status` reports) is for a
   decision the user makes after checking the owner. `apply`, `recover`, and
   `status` never remove a lock; the lock error from `apply` now names both commands.
 - **Release checks.** The helper's tests are now published under `tests/` together with a package consistency
   test, and a GitHub Actions workflow runs them on Windows, Ubuntu, and macOS with Python 3.10 and 3.15.
-
-## Earlier changes
 
 `2.0.6` adds the Systematic Debugging protocol from the user's saved Gemini Skill:
 isolate the failure, form one evidence-based hypothesis, test it, and make a minimal repair.
@@ -52,7 +69,7 @@ issue. All cases are covered by regression tests; `SKILL.md` is unchanged in bot
 
 ## Install
 
-Copy this directory into the Skills location supported by your AI host, preserving `SKILL.md`, `VERSION`, `LICENSE`, `MANIFEST.sha256`, `agents/`, `assets/`, `references/`, `schemas/`, and `scripts/`. Alternatively, extract [`project-harness-2.0.7.zip`](release/project-harness-2.0.7.zip) and copy its `project-harness/` directory. See [`SKILL.md`](SKILL.md) for activation and workflow instructions.
+Copy this directory into the Skills location supported by your AI host, preserving `SKILL.md`, `VERSION`, `LICENSE`, `MANIFEST.sha256`, `agents/`, `assets/`, `references/`, `schemas/`, and `scripts/`. Alternatively, extract [`project-harness-2.0.8.zip`](release/project-harness-2.0.8.zip) and copy its `project-harness/` directory. See [`SKILL.md`](SKILL.md) for activation and workflow instructions.
 
 Explicit invocation example:
 
@@ -63,7 +80,7 @@ Use $project-harness to continue this project from its current state to a verifi
 The Skill works without Python. For optional project-local managed state, Python 3.10+ provides a standard-library helper:
 
 ```text
-python /path/to/project-harness/scripts/harness.py init --root /path/to/project --name "Project name" --skill-version 2.0.7
+python /path/to/project-harness/scripts/harness.py init --root /path/to/project --name "Project name" --skill-version 2.0.8
 python /path/to/project-harness/scripts/harness.py status --root /path/to/project
 python /path/to/project-harness/scripts/harness.py validate --root /path/to/project
 python /path/to/project-harness/scripts/harness.py recover --root /path/to/project
@@ -76,7 +93,9 @@ The helper validates declared state and evidence. It does not prove semantic cor
 
 ## Evidence and limits
 
-The [`2.0.7` validation report](release/validation-report-2.0.7.json) records the archive hashes and the test runs for this version: 85 public tests passed on Windows 11 and on Ubuntu 26.04.1 under WSL2, both with Python 3.14.4. See the [compatibility matrix](release/compatibility-matrix-2.0.7.md). After the merge, the [CI run on the release commit](https://github.com/smmisha/project-harness/actions/runs/48788097558) passed the same 85 tests on Windows, Ubuntu, and macOS GitHub runners with Python 3.10 and 3.15. No model-behavior evaluation was performed for 2.0.7; the change does not touch `SKILL.md`.
+The [`2.0.8` validation report](release/validation-report-2.0.8.json) records the archive hashes, the local test runs on Windows 11 and on Ubuntu 26.04.1 under WSL2, and a run of the lock rule with live and exited owners on both sides of Windows and WSL. See the [compatibility matrix](release/compatibility-matrix-2.0.8.md). The CI workflow runs the public tests on Windows, Ubuntu, and macOS with Python 3.10 and 3.15 for every push and pull request; its results are on the repository's Actions page. No model-behavior evaluation was performed for 2.0.8; the change does not touch `SKILL.md`.
+
+The [`2.0.7` validation report](release/validation-report-2.0.7.json) covers the helper hardening; after the merge, the [CI run on the 2.0.7 release commit](https://github.com/smmisha/project-harness/actions/runs/48788097558) passed its 85 public tests on all three CI systems.
 
 The [`2.0.6` validation report](release/validation-report-2.0.6.json) covers the Systematic Debugging instructions: six public package checks on Linux x86_64 with Python 3.12.14 and a read-only consistency review, without a model-behavior evaluation.
 
