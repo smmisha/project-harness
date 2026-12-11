@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ctypes
 import hashlib
 import json
 import os
@@ -357,27 +358,50 @@ def validate_state(state: object) -> list[str]:
     return sorted(set(issues))
 
 
-def _normalise_input_path(root: Path, raw: str) -> tuple[str, Path]:
+def _normalise_input_path(root: Path, raw: str, label: str = "snapshot") -> tuple[str, Path]:
     if not isinstance(raw, str) or not raw.strip():
-        raise HarnessError("snapshot paths must be non-empty strings")
+        raise HarnessError(f"{label} paths must be non-empty strings")
     root = _root(root)
     portable = raw.replace("\\", "/")
     parts = portable.split("/")
     if Path(raw).is_absolute() or any(part in {"", ".", ".."} for part in parts):
-        raise HarnessError(f"unsafe snapshot path: {raw}")
+        raise HarnessError(f"unsafe {label} path: {raw}")
     lexical = root.joinpath(*parts)
     cursor = root
     for part in parts:
         cursor = cursor / part
         if cursor.is_symlink():
-            raise HarnessError(f"snapshot path must not contain symlinks: {raw}")
+            raise HarnessError(f"{label} path must not contain symlinks: {raw}")
     try:
         resolved = lexical.resolve(strict=True)
     except FileNotFoundError as exc:
-        raise HarnessError(f"snapshot file does not exist: {raw}") from exc
+        raise HarnessError(f"{label} file does not exist: {raw}") from exc
     if not resolved.is_relative_to(root) or not resolved.is_file():
-        raise HarnessError(f"snapshot path is not a regular file inside root: {raw}")
+        raise HarnessError(f"{label} path is not a regular file inside root: {raw}")
     return resolved.relative_to(root).as_posix(), resolved
+
+
+def evidence_ref_issues(root: Path, check: dict[str, Any]) -> list[str]:
+    """Return problems with the local evidence files of one check.
+
+    Each local reference must name an existing regular file inside the project
+    root. The part after ``#`` is ignored; ``http`` and ``https`` URLs are not
+    checked. Absolute paths, ``..`` and symlinks are rejected.
+    """
+    check_id = check.get("id", "<missing-check-id>")
+    references = check.get("evidence_refs")
+    if not isinstance(references, list):
+        return []
+    issues: list[str] = []
+    for reference in references:
+        if isinstance(reference, str) and re.match(r"https?://", reference, re.IGNORECASE):
+            continue
+        local = reference.split("#", 1)[0] if isinstance(reference, str) else reference
+        try:
+            _normalise_input_path(root, local, "evidence")
+        except HarnessError as exc:
+            issues.append(f"{check_id} evidence reference {reference!r} is not usable: {exc}")
+    return issues
 
 
 def _sha256_file(path: Path) -> str:
@@ -504,6 +528,10 @@ def release_issues(state: dict[str, Any], root: Path | None = None) -> list[str]
                     continue
                 if current_fingerprint != check.get("snapshot_fingerprint"):
                     issues.append(f"snapshot fingerprint is stale for check: {check.get('id')}")
+                    continue
+                evidence_issues = evidence_ref_issues(root, check)
+                if evidence_issues:
+                    issues.extend(evidence_issues)
                     continue
             covered.update(check.get("requirement_ids", []))
     for requirement_id in sorted(set(requirements).difference(covered)):
@@ -715,7 +743,10 @@ def acquire_lock(root: Path, owner: str) -> str:
             json.dump(payload, stream, ensure_ascii=False, indent=2)
             stream.write("\n")
     except FileExistsError as exc:
-        raise ConflictError(f"state lock already exists: {lock_path}") from exc
+        raise ConflictError(
+            f"state lock already exists: {lock_path}; inspect it with 'lock-status' and, "
+            "only if it is abandoned, remove it with 'clear-lock --nonce <nonce>'"
+        ) from exc
     return token
 
 
@@ -728,6 +759,146 @@ def release_lock(root: Path, token: str) -> None:
     if payload.get("nonce") != token:
         raise ConflictError("state lock belongs to another writer")
     lock_path.unlink()
+
+
+def _process_alive(pid: object) -> bool | None:
+    """Return whether a local process exists; None when it cannot be determined."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    if os.name == "nt":
+        # os.kill(pid, 0) sends CTRL_C_EVENT on Windows, so query the process instead.
+        process_query_limited_information = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        error_invalid_parameter = 87
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32))
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(process_query_limited_information, 0, pid)
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == error_access_denied:
+                return True
+            if error == error_invalid_parameter:
+                return False
+            return None
+        try:
+            exit_code = ctypes.c_uint32()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return None
+            return exit_code.value == still_active
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def inspect_lock(root: Path) -> dict[str, Any]:
+    """Describe the state lock without changing it.
+
+    A lock is abandoned only when it was written on this host and its owner
+    process no longer exists. Age alone never makes a lock abandoned.
+    """
+    lock_path = _harness_dir(root) / ".lock"
+    try:
+        raw = lock_path.read_bytes()
+    except FileNotFoundError:
+        return {"status": "absent"}
+    try:
+        lock = json.loads(raw.decode("utf-8"))
+        if not isinstance(lock, dict) or not isinstance(lock.get("nonce"), str) or not lock["nonce"]:
+            raise ValueError("lock has no nonce")
+    except (UnicodeDecodeError, ValueError):
+        return {
+            "status": "present",
+            "readable": False,
+            "content_sha256": hashlib.sha256(raw).hexdigest(),
+            "same_host": None,
+            "owner_alive": None,
+            "abandoned": False,
+            "age_seconds": None,
+        }
+    host = lock.get("host")
+    same_host = isinstance(host, str) and host.casefold() == socket.gethostname().casefold()
+    owner_alive = _process_alive(lock.get("pid")) if same_host else None
+    age_seconds = None
+    created_at = lock.get("created_at")
+    if _is_datetime(created_at):
+        created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        age_seconds = round((datetime.now(timezone.utc) - created).total_seconds(), 3)
+    return {
+        "status": "present",
+        "lock": lock,
+        "readable": True,
+        "same_host": same_host,
+        "owner_alive": owner_alive,
+        "abandoned": same_host and owner_alive is False,
+        "age_seconds": age_seconds,
+    }
+
+
+def clear_lock(root: Path, nonce: str, actor: str, force: bool = False) -> dict[str, Any]:
+    """Remove the state lock identified by ``nonce``.
+
+    Without ``force`` only an abandoned lock is removed. ``force`` is for an
+    explicit user decision and still requires the exact nonce, or the content
+    hash reported by ``lock-status`` for an unreadable lock.
+    """
+    harness_dir = _harness_dir(root)
+    lock_path = harness_dir / ".lock"
+    described = inspect_lock(root)
+    if described["status"] == "absent":
+        raise ConflictError("no state lock to clear")
+    expected = described["lock"]["nonce"] if described["readable"] else described["content_sha256"]
+    if nonce != expected:
+        raise ConflictError("lock nonce does not match; run 'lock-status' and pass the current nonce")
+    if not force and not described["abandoned"]:
+        if described["same_host"] is False:
+            reason = "the lock was written on another host"
+        elif described["owner_alive"] is True:
+            reason = "its owner process is still running"
+        else:
+            reason = "its owner cannot be identified"
+        raise ConflictError(
+            f"state lock is not abandoned: {reason}; clear it with --force only on the user's instruction"
+        )
+    try:
+        current = lock_path.read_bytes()
+    except FileNotFoundError as exc:
+        raise ConflictError("state lock disappeared before it was cleared") from exc
+    if described["readable"]:
+        try:
+            current_nonce = json.loads(current.decode("utf-8")).get("nonce")
+        except (UnicodeDecodeError, ValueError, AttributeError):
+            current_nonce = None
+    else:
+        current_nonce = hashlib.sha256(current).hexdigest()
+    if current_nonce != nonce:
+        raise ConflictError("state lock changed before it was cleared")
+    lock_path.unlink()
+    mode = "forced" if force else "abandoned"
+    owner = described["lock"] if described["readable"] else {}
+    event = _event(
+        "lock_cleared",
+        actor,
+        f"Cleared {mode} state lock of {owner.get('owner', 'unknown owner')} "
+        f"(pid {owner.get('pid')}, host {owner.get('host')})",
+    )
+    event["previous_status"] = mode
+    event["references"] = [nonce]
+    _append_event(harness_dir / "events.jsonl", event)
+    return {"status": "ok", "mode": mode, "cleared": described, "event_id": event["event_id"]}
 
 
 def apply_candidate(
@@ -813,6 +984,10 @@ def record_check(
 ) -> dict[str, Any]:
     current = load_state(root)
     candidate = upsert_check(current, check)
+    if check.get("status") == "passed":
+        evidence_issues = evidence_ref_issues(root, check)
+        if evidence_issues:
+            raise ValidationError(evidence_issues)
     return apply_candidate(
         root,
         candidate,
@@ -1171,6 +1346,12 @@ def _parser() -> argparse.ArgumentParser:
         record.add_argument("--expected-revision", type=int, required=True)
         record.add_argument("--actor", default="primary")
 
+    clear = subcommands.add_parser("clear-lock")
+    clear.add_argument("--root", type=Path, required=True)
+    clear.add_argument("--nonce", required=True)
+    clear.add_argument("--force", action="store_true")
+    clear.add_argument("--actor", default="primary")
+
     migrate = subcommands.add_parser("migrate")
     migrate.add_argument("--root", type=Path, required=True)
     migrate.add_argument("--target-version", required=True)
@@ -1188,14 +1369,13 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "validate":
             issues = validate_state(load_state(args.root))
             if issues:
-                print(json.dumps({"status": "invalid", "issues": issues}, ensure_ascii=False), file=sys.stderr)
+                print(json.dumps({"status": "invalid", "issues": issues}, ensure_ascii=True), file=sys.stderr)
                 return 1
             payload = {"status": "ok"}
         elif args.command == "lock-status":
-            lock_path = _harness_dir(args.root) / ".lock"
-            payload = {"status": "present" if lock_path.exists() else "absent"}
-            if lock_path.exists():
-                payload["lock"] = json.loads(lock_path.read_text(encoding="utf-8"))
+            payload = inspect_lock(args.root)
+        elif args.command == "clear-lock":
+            payload = clear_lock(args.root, args.nonce, args.actor, args.force)
         elif args.command == "fingerprint":
             manifest = build_snapshot_manifest(args.root, args.path)
             payload = {
@@ -1208,7 +1388,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "release-check":
             issues = release_issues(load_state(args.root), args.root)
             if issues:
-                print(json.dumps({"status": "blocked", "issues": issues}, ensure_ascii=False), file=sys.stderr)
+                print(json.dumps({"status": "blocked", "issues": issues}, ensure_ascii=True), file=sys.stderr)
                 return 1
             payload = {"status": "ok", "release_ready": True}
         elif args.command == "record-check":
@@ -1224,13 +1404,13 @@ def main(argv: list[str] | None = None) -> int:
         else:
             candidate = _load_candidate(args.candidate)
             payload = apply_candidate(args.root, candidate, args.expected_revision, args.actor)
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps(payload, ensure_ascii=True, indent=2))
         return 0
     except ValidationError as exc:
-        print(json.dumps({"status": "invalid", "issues": exc.issues}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps({"status": "invalid", "issues": exc.issues}, ensure_ascii=True), file=sys.stderr)
         return 1
     except (ConflictError, HarnessError, OSError, json.JSONDecodeError) as exc:
-        print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=True), file=sys.stderr)
         return 2
 
 
