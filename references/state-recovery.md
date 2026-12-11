@@ -16,6 +16,8 @@ Use one canonical-state writer. Workers return artifacts and proposed state chan
 
 The optional helper applies changes with expected-revision compare-and-swap, a local lock, validation, and atomic replacement. A revision conflict requires rereading and reconciliation. Do not force overwrite. Investigate a leftover lock through its owner and actual files; age alone does not prove abandonment.
 
+A leftover `.harness/.lock` blocks every helper write. `lock-status` reports the lock's owner, pid, host, nonce, age, whether it was written on this host, and whether the owner process still runs. It counts as abandoned only when it was written on this host and that process no longer exists. `clear-lock --nonce <nonce>` removes only an abandoned lock, compares the nonce again just before removal, and records a `lock_cleared` event. A lock from another host, a running owner, or an unreadable lock is never cleared automatically; `clear-lock --force` with the exact nonce (or the content hash that `lock-status` reports for an unreadable lock) is used only on the user's instruction after the owner was checked. `apply`, `recover`, and `status` never remove a lock.
+
 ## Operations
 
 Use `not_started`, `in_progress`, `succeeded`, `failed`, `unknown`, and `cancelled`. A consequential operation also has a stable intended-effect ID. `failed` means a negative outcome was established. A timeout or lost response normally means `unknown` until the effect is inspected.
@@ -34,4 +36,4 @@ If the effect cannot be established safely, stop that branch and return a contin
 
 ## Helper boundary
 
-The helper validates record shape, explicit dependencies, hashes, revisions, and release gates. `release-check` requires final verification or handover stage, an explicit release-ready result, at least one active required requirement, and current passed coverage. It does not inspect a remote provider, terminate processes, retry an operation, prove evidence truth, or authorize release.
+The helper validates record shape, explicit dependencies, hashes, revisions, and release gates. `release-check` requires final verification or handover stage, an explicit release-ready result, at least one active required requirement, and current passed coverage. `record-check` accepts a `passed` check only when each local evidence reference names an existing regular file inside the project root (text after `#` is ignored; `http` and `https` links are not checked), and `release-check` reports missing evidence the same way. `validate` does not check evidence files, so existing states keep loading. The helper does not inspect a remote provider, terminate processes, retry an operation, prove evidence truth, or authorize release.
