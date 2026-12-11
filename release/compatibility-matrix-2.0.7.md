@@ -2,8 +2,8 @@
 
 | Environment or check | Evidence for this version | Status |
 | --- | --- | --- |
-| Windows 11, Python 3.14.4 | 82 public tests passed with no skips; helper console tests force cp1251 | Verified within those checks |
-| Ubuntu 26.04.1 under WSL2, Python 3.14.4 | 82 public tests passed with no skips | Verified in WSL2 |
+| Windows 11, Python 3.14.4 | 85 public tests passed with no skips; helper console tests force cp1251 | Verified within those checks |
+| Ubuntu 26.04.1 under WSL2, Python 3.14.4 | 85 public tests passed with no skips | Verified in WSL2 |
 | Package contents | Manifest and ZIP contents agree; two builds produce identical bytes | Verified |
 | macOS | No local run; CI workflow configured but not yet run | Unverified |
 | Python 3.10 and 3.15 | Configured in the CI workflow only | Unverified |

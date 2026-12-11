@@ -147,18 +147,39 @@ class EvidenceReferenceTests(unittest.TestCase):
             self.assertFalse((root / ".harness/history" / f"state-rev-{state['revision']:08d}.json").exists())
             self.assertEqual((root / ".harness" / "events.jsonl").read_bytes(), events_before)
 
-    def test_record_check_rejects_absolute_and_escaping_evidence(self) -> None:
+    def test_record_check_rejects_absolute_escaping_and_unrepresentable_evidence(self) -> None:
+        for kind in ("absolute", "escaping", "directory", "pytest-node", "scheme", "nul"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir) / "project"
+                root.mkdir()
+                state = release_ready_project(root)
+                (Path(temp_dir) / "outside-evidence.log").write_text("outside", encoding="utf-8")
+                reference = {
+                    "absolute": str(root / "product.txt"),
+                    "escaping": "../outside-evidence.log",
+                    "directory": ".harness/evidence",
+                    "pytest-node": "tests/test_x.py::test_y",
+                    "scheme": "ci:run/42",
+                    "nul": "evidence\x00.log",
+                }[kind]
+                check = passed_check("product.txt", [reference])
+                check["snapshot_fingerprint"] = snapshot_fingerprint(root, ["product.txt"])
+                with self.assertRaises(ValidationError) as caught:
+                    record_check(root, check, state["revision"], "test")
+                self.assertTrue(any("CHK-1 evidence reference" in issue for issue in caught.exception.issues))
+                self.assertEqual(load_state(root)["revision"], state["revision"])
+
+    def test_release_check_reports_unrepresentable_evidence_as_an_issue(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             state = release_ready_project(root)
-            outside = Path(temp_dir).parent / "outside-evidence.log"
-            for reference in (str(root / "product.txt"), "../outside-evidence.log", ".harness/evidence"):
-                check = passed_check("product.txt", [reference])
-                check["snapshot_fingerprint"] = snapshot_fingerprint(root, ["product.txt"])
-                with self.subTest(reference=reference):
-                    with self.assertRaises(ValidationError):
-                        record_check(root, check, state["revision"], "test")
-            self.assertFalse(outside.exists())
+            check = passed_check("product.txt", ["tests/test_x.py::test_y"])
+            check["snapshot_fingerprint"] = snapshot_fingerprint(root, ["product.txt"])
+            state["checks"]["current"] = [check]
+            apply_candidate(root, state, state["revision"], "test")
+            result = run_helper("release-check", "--root", str(root))
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertTrue(any("test_x.py::test_y" in issue for issue in json.loads(result.stderr)["issues"]))
 
     def test_record_check_accepts_anchor_url_and_existing_file(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -305,6 +326,9 @@ class AbandonedLockTests(unittest.TestCase):
             forced = run_helper("clear-lock", "--root", str(root), "--nonce", lock["nonce"], "--force")
             self.assertEqual(forced.returncode, 0, forced.stderr)
             self.assertFalse(lock_path.exists())
+            last = json.loads((root / ".harness/events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual((last["kind"], last["previous_status"]), ("lock_cleared", "forced"))
+            self.assertEqual(last["references"], [lock["nonce"]])
 
     def test_lock_from_another_host_is_not_abandoned(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -339,6 +363,37 @@ class AbandonedLockTests(unittest.TestCase):
             forced = run_helper("clear-lock", "--root", str(root), "--nonce", digest, "--force")
             self.assertEqual(forced.returncode, 0, forced.stderr)
             self.assertFalse(lock_path.exists())
+
+    def test_lock_with_unusable_pid_or_host_is_not_abandoned(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            init_project(root, "Example", "2.0.7")
+            host = __import__("socket").gethostname()
+            for lock in (
+                {"owner": "w", "pid": 2 ** 40, "host": host, "created_at": "2026-12-11T10:00:00Z", "nonce": "c" * 32},
+                {"owner": "w", "pid": 2 ** 32 + os.getpid(), "host": host, "created_at": "x", "nonce": "c" * 32},
+                {"owner": "w", "pid": 999999, "created_at": "2026-12-11T10:00:00Z", "nonce": "c" * 32},
+            ):
+                with self.subTest(lock=lock):
+                    (root / ".harness/.lock").write_text(json.dumps(lock), encoding="utf-8")
+                    result = run_helper("lock-status", "--root", str(root))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    status = json.loads(result.stdout)
+                    self.assertIsNone(status["owner_alive"])
+                    self.assertIs(status["abandoned"], False)
+                    refused = run_helper("clear-lock", "--root", str(root), "--nonce", "c" * 32)
+                    self.assertEqual(refused.returncode, 2)
+                    self.assertNotIn("another host", json.loads(refused.stderr)["message"])
+
+    def test_clear_lock_without_lock_fails_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            init_project(root, "Example", "2.0.7")
+            events_before = (root / ".harness/events.jsonl").read_bytes()
+            result = run_helper("clear-lock", "--root", str(root), "--nonce", "c" * 32, "--force")
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(json.loads(result.stderr)["status"], "error")
+            self.assertEqual((root / ".harness/events.jsonl").read_bytes(), events_before)
 
     def test_recover_and_status_leave_the_lock_in_place(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

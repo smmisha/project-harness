@@ -20,10 +20,12 @@ from 2.0.6, and the state, check, and event schemas are unchanged.
   whether its owner process still runs. A lock counts as abandoned only when it was written on this host and
   that process no longer exists; age alone never does. The new `clear-lock --nonce <nonce>` removes only such a
   lock, compares the nonce again just before removal, and records a `lock_cleared` event. `clear-lock --force`
-  with the exact nonce is for a decision the user makes after checking the owner. `apply`, `recover`, and
+  with the exact nonce (or, for an unreadable lock, the content hash that `lock-status` reports) is for a
+  decision the user makes after checking the owner. `apply`, `recover`, and
   `status` never remove a lock; the lock error from `apply` now names both commands.
 - **Release checks.** The helper's tests are now published under `tests/` together with a package consistency
-  test, and a GitHub Actions workflow runs them on Windows, Ubuntu, and macOS with Python 3.10 and 3.15.
+  test, and a GitHub Actions workflow is configured to run them on Windows, Ubuntu, and macOS with Python 3.10
+  and 3.15.
 
 ## Earlier changes
 
@@ -75,7 +77,7 @@ The helper validates declared state and evidence. It does not prove semantic cor
 
 ## Evidence and limits
 
-The [`2.0.7` validation report](release/validation-report-2.0.7.json) records the archive hashes and the test runs for this version: 82 public tests passed on Windows 11 and on Ubuntu 26.04.1 under WSL2, both with Python 3.14.4. See the [compatibility matrix](release/compatibility-matrix-2.0.7.md). macOS was not run locally, and the CI workflow added in this release had not run when the report was written. No model-behavior evaluation was performed for 2.0.7; the change does not touch `SKILL.md`.
+The [`2.0.7` validation report](release/validation-report-2.0.7.json) records the archive hashes and the test runs for this version: 85 public tests passed on Windows 11 and on Ubuntu 26.04.1 under WSL2, both with Python 3.14.4. See the [compatibility matrix](release/compatibility-matrix-2.0.7.md). macOS was not run locally, and the CI workflow added in this release had not run when the report was written. No model-behavior evaluation was performed for 2.0.7; the change does not touch `SKILL.md`.
 
 The [`2.0.6` validation report](release/validation-report-2.0.6.json) covers the Systematic Debugging instructions: six public package checks on Linux x86_64 with Python 3.12.14 and a read-only consistency review, without a model-behavior evaluation.
 

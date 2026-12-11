@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import ctypes
 import hashlib
 import json
 import os
@@ -399,7 +398,8 @@ def evidence_ref_issues(root: Path, check: dict[str, Any]) -> list[str]:
         local = reference.split("#", 1)[0] if isinstance(reference, str) else reference
         try:
             _normalise_input_path(root, local, "evidence")
-        except HarnessError as exc:
+        except (HarnessError, OSError, ValueError) as exc:
+            # OSError/ValueError: names the platform cannot represent (":" or NUL).
             issues.append(f"{check_id} evidence reference {reference!r} is not usable: {exc}")
     return issues
 
@@ -763,9 +763,11 @@ def release_lock(root: Path, token: str) -> None:
 
 def _process_alive(pid: object) -> bool | None:
     """Return whether a local process exists; None when it cannot be determined."""
-    if type(pid) is not int or pid <= 0:
+    if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
         return None
     if os.name == "nt":
+        import ctypes
+
         # os.kill(pid, 0) sends CTRL_C_EVENT on Windows, so query the process instead.
         process_query_limited_information = 0x1000
         still_active = 259
@@ -799,7 +801,7 @@ def _process_alive(pid: object) -> bool | None:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError):
         return None
     return True
 
@@ -830,7 +832,7 @@ def inspect_lock(root: Path) -> dict[str, Any]:
             "age_seconds": None,
         }
     host = lock.get("host")
-    same_host = isinstance(host, str) and host.casefold() == socket.gethostname().casefold()
+    same_host = host.casefold() == socket.gethostname().casefold() if isinstance(host, str) else None
     owner_alive = _process_alive(lock.get("pid")) if same_host else None
     age_seconds = None
     created_at = lock.get("created_at")
@@ -843,7 +845,7 @@ def inspect_lock(root: Path) -> dict[str, Any]:
         "readable": True,
         "same_host": same_host,
         "owner_alive": owner_alive,
-        "abandoned": same_host and owner_alive is False,
+        "abandoned": same_host is True and owner_alive is False,
         "age_seconds": age_seconds,
     }
 
