@@ -1,0 +1,97 @@
+{
+  "schema_version": "1.0",
+  "version": "2.0.8",
+  "status": "locally_verified",
+  "base_commit": "80efd438f4ab6c5e4b00b34bf2eff509e961e95c",
+  "package": {
+    "path": "release/project-harness-2.0.8.zip",
+    "sha256": "d99fce220c5d9f7f271432b6ee6333688f31afd27734cd1b1a0f8232545d96ae",
+    "size_bytes": 34485,
+    "entries": 19,
+    "manifest_sha256": "48ae4cc2b1bd549e7ce6c8e82082e70502dc16fe43e6e86766ee2dedeaf9d980",
+    "skill_sha256": "3262a2f259581727ccacce251ef73aeeb839fbd5d5ed42930cc78043f11ea537",
+    "helper_sha256": "bb4d2063f56316436920deb39e6af7ccad5d9cfb631fabf584b848fe25d157a1",
+    "reproducible_rebuild": "Two local builds with tools/package_skill.py produced identical bytes (fixed ZIP timestamp 1980-01-01T00:00:00, sorted entries, mode 0644)."
+  },
+  "changes_from_previous": "Helper only. In 2.0.7 a lock counted as abandoned when its host name matched and its pid was missing from the checker's process table. Windows and WSL report the same host name but number processes separately, so clear-lock without --force could remove a lock held by a running process on the other side, and lock-status from either side called such a lock abandoned. A new lock records its process table ('windows', 'darwin', or 'linux:' plus the pid namespace link); lock-status adds same_process_table and local_process_table; a lock is abandoned only when host and process table both match and the pid is gone. Locks without the field, or from another table, report owner_alive null and abandoned false, and clear-lock without --force refuses them with a reason. references/state-recovery.md documents the rule and the remaining limitation: two computers with the same host name sharing the project folder cannot be told apart.",
+  "environment": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "machine": "AMD64",
+    "python": "3.14.4"
+  },
+  "deterministic_tests": {
+    "public_suite_windows": {
+      "command": "python -m unittest discover -s tests -v",
+      "python": "3.14.4",
+      "started_at_utc": "2026-12-11T13:56:29.330900Z",
+      "finished_at_utc": "2026-12-11T13:56:52.703760Z",
+      "tests_run": 87,
+      "result": "OK",
+      "console_encoding": "PYTHONIOENCODING and PYTHONUTF8 unset; helper console tests force cp1251"
+    },
+    "public_suite_ubuntu_wsl2": {
+      "command": "python3 -m unittest discover -s tests -v",
+      "platform": "Ubuntu 26.04.1 LTS under WSL2",
+      "python": "3.14.4",
+      "tests_run": 87,
+      "result": "OK"
+    },
+    "development_suite_windows": {
+      "command": "python -m unittest discover -s tests -t .",
+      "tests_run": 159,
+      "result": "OK"
+    },
+    "development_suite_ubuntu_wsl2": {
+      "command": "python3 -m unittest discover -s tests -t .",
+      "tests_run": 159,
+      "result": "OK"
+    },
+    "public_suite_output_windows": "test_empty_new_project_is_not_ready_for_release (test_checks.CheckTests.test_empty_new_project_is_not_ready_for_release) ... ok\ntest_failed_required_check_blocks_release_despite_other_passed_check (test_checks.CheckTests.test_failed_required_check_blocks_release_despite_other_passed_check) ... ok\ntest_old_log_for_other_snapshot_does_not_release (test_checks.CheckTests.test_old_log_for_other_snapshot_does_not_release) ... ok\ntest_only_dependent_passed_check_becomes_stale (test_checks.CheckTests.test_only_dependent_passed_check_becomes_stale) ... ok\ntest_recorded_check_releases_exact_snapshot_then_detects_change (test_checks.CheckTests.test_recorded_check_releases_exact_snapshot_then_detects_change) ... ok\ntest_unavailable_unused_source_does_not_block_release (test_checks.CheckTests.test_unavailable_unused_source_does_not_block_release) ... ok\ntest_unavailable_used_source_blocks_dependent_requirement (test_checks.CheckTests.test_unavailable_used_source_blocks_dependent_requirement) ... ok\ntest_fingerprint_is_order_independent_and_byte_sensitive (test_fingerprint.FingerprintTests.test_fingerprint_is_order_independent_and_byte_sensitive) ... ok\ntest_manifest_has_canonical_fields (test_fingerprint.FingerprintTests.test_manifest_has_canonical_fields) ... ok\ntest_path_traversal_and_symlink_are_rejected (test_fingerprint.FingerprintTests.test_path_traversal_and_symlink_are_rejected) ... ok\ntest_apply_names_the_recovery_commands (test_helper_hardening.AbandonedLockTests.test_apply_names_the_recovery_commands) ... ok\ntest_clear_lock_refuses_live_owner_unless_forced_with_exact_nonce (test_helper_hardening.AbandonedLockTests.test_clear_lock_refuses_live_owner_unless_forced_with_exact_nonce) ... ok\ntest_clear_lock_removes_abandoned_lock_and_records_event (test_helper_hardening.AbandonedLockTests.test_clear_lock_removes_abandoned_lock_and_records_event) ... ok\ntest_clear_lock_without_lock_fails_cleanly (test_helper_hardening.AbandonedLockTests.test_clear_lock_without_lock_fails_cleanly) ... ok\ntest_dead_pid_in_another_or_unknown_process_table_is_not_abandoned (test_helper_hardening.AbandonedLockTests.test_dead_pid_in_another_or_unknown_process_table_is_not_abandoned) ... ok\ntest_lock_from_another_host_is_not_abandoned (test_helper_hardening.AbandonedLockTests.test_lock_from_another_host_is_not_abandoned) ... ok\ntest_lock_records_its_process_table (test_helper_hardening.AbandonedLockTests.test_lock_records_its_process_table) ... ok\ntest_lock_status_reports_owner_liveness (test_helper_hardening.AbandonedLockTests.test_lock_status_reports_owner_liveness) ... ok\ntest_lock_with_unusable_pid_or_host_is_not_abandoned (test_helper_hardening.AbandonedLockTests.test_lock_with_unusable_pid_or_host_is_not_abandoned) ... ok\ntest_recover_and_status_leave_the_lock_in_place (test_helper_hardening.AbandonedLockTests.test_recover_and_status_leave_the_lock_in_place) ... ok\ntest_unreadable_lock_needs_force_with_content_hash (test_helper_hardening.AbandonedLockTests.test_unreadable_lock_needs_force_with_content_hash) ... ok\ntest_apply_and_status_survive_a_legacy_console_encoding (test_helper_hardening.ConsoleOutputTests.test_apply_and_status_survive_a_legacy_console_encoding) ... ok\ntest_error_messages_are_ascii_json (test_helper_hardening.ConsoleOutputTests.test_error_messages_are_ascii_json) ... ok\ntest_state_files_keep_utf8_text (test_helper_hardening.ConsoleOutputTests.test_state_files_keep_utf8_text) ... ok\ntest_non_passed_check_keeps_unverified_evidence (test_helper_hardening.EvidenceReferenceTests.test_non_passed_check_keeps_unverified_evidence) ... ok\ntest_record_check_accepts_anchor_url_and_existing_file (test_helper_hardening.EvidenceReferenceTests.test_record_check_accepts_anchor_url_and_existing_file) ... ok\ntest_record_check_rejects_absolute_escaping_and_unrepresentable_evidence (test_helper_hardening.EvidenceReferenceTests.test_record_check_rejects_absolute_escaping_and_unrepresentable_evidence) ... ok\ntest_record_check_rejects_missing_evidence_without_writing (test_helper_hardening.EvidenceReferenceTests.test_record_check_rejects_missing_evidence_without_writing) ... ok\ntest_release_check_reports_missing_evidence_only_with_root (test_helper_hardening.EvidenceReferenceTests.test_release_check_reports_missing_evidence_only_with_root) ... ok\ntest_release_check_reports_unrepresentable_evidence_as_an_issue (test_helper_hardening.EvidenceReferenceTests.test_release_check_reports_unrepresentable_evidence_as_an_issue) ... ok\ntest_validate_does_not_check_evidence_files (test_helper_hardening.EvidenceReferenceTests.test_validate_does_not_check_evidence_files) ... ok\ntest_apply_uses_expected_revision_and_appends_event (test_helper_storage.HelperStorageTests.test_apply_uses_expected_revision_and_appends_event) ... ok\ntest_existing_lock_blocks_second_writer (test_helper_storage.HelperStorageTests.test_existing_lock_blocks_second_writer) ... ok\ntest_history_preserves_each_previous_state (test_helper_storage.HelperStorageTests.test_history_preserves_each_previous_state) ... ok\ntest_init_creates_state_events_and_directories_without_overwrite (test_helper_storage.HelperStorageTests.test_init_creates_state_events_and_directories_without_overwrite) ... ok\ntest_invalid_capabilities_do_not_change_state_or_history (test_helper_storage.HelperStorageTests.test_invalid_capabilities_do_not_change_state_or_history) ... ok\ntest_nonexistent_root_is_rejected (test_helper_storage.HelperStorageTests.test_nonexistent_root_is_rejected) ... ok\ntest_status_reports_no_invented_percentage (test_helper_storage.HelperStorageTests.test_status_reports_no_invented_percentage) ... ok\ntest_invalid_v1_does_not_replace_source_state (test_migration.MigrationTests.test_invalid_v1_does_not_replace_source_state) ... ok\ntest_migration_preserves_backup_and_fixes_known_v1_blockers (test_migration.MigrationTests.test_migration_preserves_backup_and_fixes_known_v1_blockers) ... ok\ntest_unknown_operation_remains_open_and_blocking (test_migration.MigrationTests.test_unknown_operation_remains_open_and_blocking) ... ok\ntest_confirmed_effect_closes_only_matching_blocker (test_operations_recovery.OperationRecoveryTests.test_confirmed_effect_closes_only_matching_blocker) ... ok\ntest_recovery_summary_preserves_work_and_surfaces_unknown_effect (test_operations_recovery.OperationRecoveryTests.test_recovery_summary_preserves_work_and_surfaces_unknown_effect) ... ok\ntest_successful_retry_closes_failed_effect_blocker_and_keeps_history (test_operations_recovery.OperationRecoveryTests.test_successful_retry_closes_failed_effect_blocker_and_keeps_history) ... ok\ntest_unknown_operation_cannot_be_retried_blindly (test_operations_recovery.OperationRecoveryTests.test_unknown_operation_cannot_be_retried_blindly) ... ok\ntest_local_markdown_links_resolve (test_package_consistency.PackageConsistencyTests.test_local_markdown_links_resolve) ... ok\ntest_manifest_lists_exactly_the_packaged_files_with_current_hashes (test_package_consistency.PackageConsistencyTests.test_manifest_lists_exactly_the_packaged_files_with_current_hashes) ... ok\ntest_readme_names_the_current_version_and_archive (test_package_consistency.PackageConsistencyTests.test_readme_names_the_current_version_and_archive) ... ok\ntest_skill_body_stays_within_word_limit (test_package_consistency.PackageConsistencyTests.test_skill_body_stays_within_word_limit) ... ok\ntest_skill_frontmatter_uses_only_allowed_keys (test_package_consistency.PackageConsistencyTests.test_skill_frontmatter_uses_only_allowed_keys) ... ok\ntest_version_is_a_release_number (test_package_consistency.PackageConsistencyTests.test_version_is_a_release_number) ... ok\ntest_apply_keeps_previous_requirement_contents (test_release_package.ReleasePackageTests.test_apply_keeps_previous_requirement_contents) ... ok\ntest_apply_rejects_null_capabilities (test_release_package.ReleasePackageTests.test_apply_rejects_null_capabilities) ... ok\ntest_manifest_matches_repository_and_archive_bytes (test_release_package.ReleasePackageTests.test_manifest_matches_repository_and_archive_bytes) ... ok\ntest_new_project_cannot_pass_release_check (test_release_package.ReleasePackageTests.test_new_project_cannot_pass_release_check) ... ok\ntest_packaged_helper_initializes_and_validates_state (test_release_package.ReleasePackageTests.test_packaged_helper_initializes_and_validates_state) ... ok\ntest_validation_report_identifies_the_archive (test_release_package.ReleasePackageTests.test_validation_report_identifies_the_archive) ... ok\ntest_check_id_must_match_schema_pattern (test_state_schema.CheckIssuesSchemaConformanceTests.test_check_id_must_match_schema_pattern) ... ok\ntest_environment_values_must_be_json_scalars (test_state_schema.CheckIssuesSchemaConformanceTests.test_environment_values_must_be_json_scalars) ... ok\ntest_extensions_must_be_an_object_when_present (test_state_schema.CheckIssuesSchemaConformanceTests.test_extensions_must_be_an_object_when_present) ... ok\ntest_id_list_fields_reject_duplicate_items (test_state_schema.CheckIssuesSchemaConformanceTests.test_id_list_fields_reject_duplicate_items) ... ok\ntest_nonempty_string_list_items_are_enforced (test_state_schema.CheckIssuesSchemaConformanceTests.test_nonempty_string_list_items_are_enforced) ... ok\ntest_reference_items_reject_wrong_types_without_crashing (test_state_schema.CheckIssuesSchemaConformanceTests.test_reference_items_reject_wrong_types_without_crashing) ... ok\ntest_reference_lists_reject_wrong_types_without_crashing (test_state_schema.CheckIssuesSchemaConformanceTests.test_reference_lists_reject_wrong_types_without_crashing) ... ok\ntest_requirement_and_task_id_items_must_match_pattern (test_state_schema.CheckIssuesSchemaConformanceTests.test_requirement_and_task_id_items_must_match_pattern) ... ok\ntest_status_rejects_wrong_types_without_crashing (test_state_schema.CheckIssuesSchemaConformanceTests.test_status_rejects_wrong_types_without_crashing) ... ok\ntest_unexpected_check_field_is_rejected (test_state_schema.CheckIssuesSchemaConformanceTests.test_unexpected_check_field_is_rejected) ... ok\ntest_valid_reference_items_still_check_requirement_and_task_membership (test_state_schema.CheckIssuesSchemaConformanceTests.test_valid_reference_items_still_check_requirement_and_task_membership) ... ok\ntest_invalid_writes_return_json_and_preserve_state_and_history (test_state_schema.InvalidRecordCliTests.test_invalid_writes_return_json_and_preserve_state_and_history) ... ok\ntest_bare_planned_check_is_rejected (test_state_schema.StateValidationTests.test_bare_planned_check_is_rejected) ... ok\ntest_capabilities_must_match_schema (test_state_schema.StateValidationTests.test_capabilities_must_match_schema) ... ok\ntest_checks_container_rejects_extra_keys (test_state_schema.StateValidationTests.test_checks_container_rejects_extra_keys) ... ok\ntest_duplicate_active_ids_are_rejected (test_state_schema.StateValidationTests.test_duplicate_active_ids_are_rejected) ... ok\ntest_extensions_and_legacy_must_be_objects_when_present (test_state_schema.StateValidationTests.test_extensions_and_legacy_must_be_objects_when_present) ... ok\ntest_missing_nullable_fields_are_rejected_but_explicit_null_is_accepted (test_state_schema.StateValidationTests.test_missing_nullable_fields_are_rejected_but_explicit_null_is_accepted) ... ok\ntest_new_state_is_valid (test_state_schema.StateValidationTests.test_new_state_is_valid) ... ok\ntest_null_requirement_ids_is_a_validation_issue_not_a_crash (test_state_schema.StateValidationTests.test_null_requirement_ids_is_a_validation_issue_not_a_crash) ... ok\ntest_operation_status_rejects_wrong_types_without_crashing (test_state_schema.StateValidationTests.test_operation_status_rejects_wrong_types_without_crashing) ... ok\ntest_operation_task_reference_rejects_wrong_types_without_crashing (test_state_schema.StateValidationTests.test_operation_task_reference_rejects_wrong_types_without_crashing) ... ok\ntest_operations_container_rejects_extra_keys (test_state_schema.StateValidationTests.test_operations_container_rejects_extra_keys) ... ok\ntest_passed_check_requires_current_fingerprint_and_evidence (test_state_schema.StateValidationTests.test_passed_check_requires_current_fingerprint_and_evidence) ... ok\ntest_project_id_must_match_schema_pattern (test_state_schema.StateValidationTests.test_project_id_must_match_schema_pattern) ... ok\ntest_scope_lists_must_match_schema (test_state_schema.StateValidationTests.test_scope_lists_must_match_schema) ... ok\ntest_state_enum_fields_reject_wrong_types_without_crashing (test_state_schema.StateValidationTests.test_state_enum_fields_reject_wrong_types_without_crashing) ... ok\ntest_unexpected_top_level_field_is_rejected (test_state_schema.StateValidationTests.test_unexpected_top_level_field_is_rejected) ... ok\ntest_unknown_operation_requires_intended_effect (test_state_schema.StateValidationTests.test_unknown_operation_requires_intended_effect) ... ok\ntest_unknown_stage_is_rejected (test_state_schema.StateValidationTests.test_unknown_stage_is_rejected) ... ok\n\n----------------------------------------------------------------------\nRan 87 tests in 22.780s\n\nOK\n"
+  },
+  "cross_environment_lock_check": {
+    "setup": "Windows 11 and Ubuntu 26.04.1 under WSL2 on one machine, both with the same host name; throwaway projects on a Windows drive mounted in WSL; the helper's acquire_lock and release_lock called directly by a holder process.",
+    "cases": [
+      "1. live WSL owner, clear-lock from Windows without --force: expected refused and lock kept",
+      "2. live Windows owner, lock-status from WSL: expected abandoned false",
+      "3. exited Windows owner, lock-status from Windows: expected abandoned true",
+      "4. exited WSL owner, lock-status from WSL: expected abandoned true"
+    ],
+    "result_2_0_8": [
+      "-> OK (expected: refused, lock kept)",
+      "-> OK (expected: abandoned false)",
+      "-> OK (expected: abandoned true)",
+      "-> OK (expected: abandoned true)"
+    ],
+    "verdict_2_0_8": "PASS",
+    "result_2_0_7": [
+      "-> FAIL (expected: refused, lock kept)",
+      "-> FAIL (expected: abandoned false)",
+      "-> OK (expected: abandoned true)",
+      "-> OK (expected: abandoned true)"
+    ],
+    "verdict_2_0_7": "FAIL"
+  },
+  "structural_checks": {
+    "manifest_and_archive_readback": "passed",
+    "only_packaged_changes": [
+      "MANIFEST.sha256",
+      "VERSION",
+      "references/state-recovery.md",
+      "scripts/harness.py"
+    ],
+    "skill_md_unchanged_from_2_0_7": true,
+    "schemas_unchanged": true,
+    "older_helper_reads_new_lock": "The 2.0.7 helper's lock-status and clear-lock read a lock written by 2.0.8 without error."
+  },
+  "regressions_reproduced_before_fix": "New tests failed on the 2.0.7 helper and pass on 2.0.8: a lock with this host name, an exited pid and a foreign, missing, or non-string process table was reported with owner_alive false and abandoned true, and a new lock recorded no process table. The cross-environment check gave FAIL on 2.0.7 for cases 1 and 2.",
+  "behavioral_evidence": "No model-behavior evaluation was performed for 2.0.8. SKILL.md is unchanged from 2.0.7.",
+  "unverified": [
+    "CI for this version had not run when this report was written; the workflow runs on every push and pull request",
+    "Two WSL distributions, containers sharing a host name, and Cygwin or MSYS Python: covered by the rule, not run",
+    "Linux outside WSL2 on a local machine (only the Ubuntu CI runner)",
+    "Model behavior with 2.0.8 instructions",
+    "Host-specific compatibility of 2.0.8"
+  ],
+  "verified_at_utc": "2026-12-11T13:56:52.703760Z",
+  "independent_review": "A separate agent reviewed both diffs against the requirements in temporary copies: no blockers or should-fix items. It confirmed the process-table rule on synthetic locks (matching, empty, foreign, missing label; missing or different host; bad pid; unreadable lock), that the 2.0.7 helper reads a 2.0.8 lock, and that the new tests fail on the 2.0.7 helper. Following its notes, references/state-recovery.md now says that a lock left by a WSL distribution or container that has since restarted needs --force."
+}
