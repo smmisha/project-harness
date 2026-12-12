@@ -75,6 +75,18 @@ When an unexpected check or execution failure interrupts implementation or verif
 
 Report concise factual progress during long work: current stage, verified result, blocker if any, and next action. Do not invent completion percentages.
 
+## Loop until verified
+
+Use a loop when the user asks to keep working until a checkable condition holds, or sets a host goal. Read [the loop reference](references/loop.md) first.
+
+1. Agree a contract before the first change: the goal, the checks that decide it, protected files (the tests and configs behind those checks), a budget (default 8 iterations and 60 minutes), and what you may do unasked. If the user named no permissions: read, run diagnostics and the contract checks, edit files inside the project root; anything external, destructive, spending or on the desktop needs the user's word.
+2. With the helper: `loop arm`, show the contract it prints, and wait for the user's yes unless they already named those commands. A host goal's continuation is not the user's reply. Then repeat: change, `loop tick`, obey the verdict and its `next` line. While a loop is unfinished, run `loop status` first after compaction or resume. Quote the helper's verdict line verbatim; never compose or edit one. If a helper call fails, follow its hint once; if it fails again or is denied, report and ask as for a blocked verdict.
+3. Without the helper from the start, keep the same contract in the conversation, count iterations yourself, and call the result self-counted.
+4. On a final verdict, stop. On a blocked verdict, ask once and make no loop calls until the user replies, unless its `next` line says otherwise. Never edit protected files or a check, re-arm, or extend the budget on your own; if a check looks wrong, use `loop ask`.
+5. End each loop turn with: This turn, Verdict and left, Next, Need from you.
+
+A finished loop supports `locally_verified` at most; handover rules still apply.
+
 ## Verify and finish
 
 Before a readiness claim:
