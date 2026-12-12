@@ -15,10 +15,12 @@ in `.harness/loop/` and never touches managed state.
 - **Ticks and verdicts.** Each `loop tick` runs the recorded commands on an unchanged snapshot of the watched
   files and prints one verdict: `continue`, `reassess`, `waiting`, `blocked_owner`, `done`, `budget_exhausted`,
   `stalled`, or `stopped`, with one exact next action. `done` needs every check to pass on one snapshot that
-  did not change while they ran, and supports `locally_verified` at most.
+  did not change while they ran, and supports `locally_verified` at most. An `observe` check passes when
+  someone reports it: it counts as a reported result (`includes_reported`), not as a check the helper ran.
 - **Processes.** Each check runs with a time limit and an output limit. On Windows its whole process tree runs
-  in a job object and is ended on timeout, after it finishes, and when the helper itself is killed; on POSIX
-  its process group is ended the same way, except when the helper is killed.
+  in a job object and is ended on timeout, after it finishes, and when the helper itself is killed, unless
+  Windows cannot create the job (flag `job_unavailable`), in which case descendants may survive; on POSIX its
+  process group is ended the same way, except when the helper is killed.
 - **What it guarantees and what it does not.** The helper runs only the recorded commands, counts iterations
   and time, binds `done` to an unchanged snapshot, and detects a changed contract, changed protected files, a
   repeated state, and a change after `done`. It cannot establish that the user approved the contract, cannot
@@ -27,10 +29,13 @@ in `.harness/loop/` and never touches managed state.
   [`references/loop.md`](references/loop.md).
 - **Hosts.** A loop starts only when the Skill is engaged: name it, or ask in words from its description, such
   as "bring it to a verified result". Repeating turns is the host's job: in Claude Code and Codex CLI the user
-  can set `/goal` with the text that `loop arm` prints; without such a mechanism each turn runs one step.
+  can set `/goal` with the text that `loop arm` prints; without such a mechanism each turn runs one step. A goal
+  does not change the permission mode. Pre-allow only `loop tick`, `loop status`, `loop observe`, and
+  `loop ask`, never `loop arm` or `loop amend`. Check output in `.harness/loop/out/` may hold secrets.
 
 No model-behavior evaluation was run for 2.1.0: how agents follow the new section is not measured. The tests
-ran on Windows 11 and on Ubuntu 26.04.1 under WSL2; macOS runs only in CI.
+ran on Windows 11 and on Ubuntu 26.04.1 under WSL2. There was no local macOS run: macOS and Python 3.10 are
+exercised only by the CI workflow.
 
 ## Earlier changes
 

@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -18,9 +19,9 @@ from unittest import mock
 
 from scripts import harness as H
 try:
-    from tests.loop_support import Abort, LoopProject, abort_after_write, other_system, run_thread
+    from tests.loop_support import Abort, LoopProject, abort_after_write, kill_pid_file, other_system, run_thread, tree
 except ImportError:  # the public repository runs the tests folder as top level
-    from loop_support import Abort, LoopProject, abort_after_write, other_system, run_thread
+    from loop_support import Abort, LoopProject, abort_after_write, kill_pid_file, other_system, run_thread, tree
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
@@ -89,6 +90,27 @@ class ExecutableTests(unittest.TestCase):
         self.assertTrue(report["checks"][0]["inside_root"])
         self.assertTrue(any("inside the project root and is protected" in note for note in report["notes"]))
 
+    def test_15c_helper_started_from_the_project_root(self) -> None:
+        # In real use the current directory is the project root, where Windows looks for a bare name first.
+        p = self.p
+        outside = p.base / "bin"
+        make_tool(outside, "tool")
+        make_tool(p.root, "tool")
+        environment = {"PATH": str(outside)}
+        contract = p.contract([self.contract_check(["tool"], env=environment)])
+        code, out, err = p.cli("arm", "--contract", str(contract), cwd=p.root)
+        self.assertEqual(code, 0, err)
+        executable = Path(out["checks"][0]["executable"])
+        self.assertTrue(os.path.samefile(executable.parent, outside), executable)
+        self.assertFalse(out["checks"][0]["inside_root"])
+        q = LoopProject(self)
+        make_tool(q.root, "tool")
+        (q.base / "empty").mkdir()
+        contract = q.contract([self.contract_check(["tool"], env={"PATH": str(q.base / "empty")})])
+        code, _out, err = q.cli("arm", "--contract", str(contract), cwd=q.root)
+        self.assertEqual(code, 2)
+        self.assertIn("executable not found", err)
+
     def test_15b_path_entry_through_a_link_is_named(self) -> None:
         p = self.p
         outside = p.base / "bin"
@@ -124,6 +146,326 @@ class ExecutableTests(unittest.TestCase):
         report = p.arm([self.contract_check([str(tool)])])
         self.assertTrue(report["checks"][0]["inside_root"])
         self.assertIn("scripts/" + tool.name, p.doc()["contract"]["protected"])
+        self.assertTrue(any("inside the project root and is protected" in note for note in report["notes"]))
+
+    def test_16e_other_spellings_of_the_root(self) -> None:
+        # A link above the root stands in for /var on macOS and for 8.3 names on Windows.
+        p = self.p
+        tool = make_tool(p.root / "scripts", "run")
+        (p.root / "run_checks.txt").write_text("v0", encoding="utf-8")
+        outside = Path(tempfile.mkdtemp(prefix="loop-alias-"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        link_dir(outside / "base", p.base)
+        link_dir(outside / "scripts", p.root / "scripts")
+        above = outside / "base" / p.root.name
+        for spelling in (above / "scripts" / tool.name, outside / "scripts" / tool.name):
+            with self.subTest(executable=spelling.relative_to(outside).as_posix()):
+                q_notes: list[str] = []
+                named: set[str] = set()
+                root = H._LoopPaths(p.root).root
+                check = H._loop_prepare_check(
+                    root, self.contract_check([str(spelling), str(above / "run_checks.txt")]),
+                    {"tick_budget_s": 600}, q_notes, named,
+                )
+                self.assertTrue(check["exe_inside_root"])
+                self.assertEqual(Path(check["exe"]), root / "scripts" / tool.name)
+                self.assertEqual(named, {"scripts/" + tool.name, "run_checks.txt"})
+
+    def test_16f_link_inside_the_root_is_refused_in_any_spelling(self) -> None:
+        p = self.p
+        tool = make_tool(p.root / "scripts", "run")
+        link_dir(p.root / "linked", p.root / "scripts")
+        outside = Path(tempfile.mkdtemp(prefix="loop-alias-"))
+        self.addCleanup(shutil.rmtree, outside, True)
+        link_dir(outside / "base", p.base)
+        for start in (p.root, outside / "base" / p.root.name):
+            with self.subTest(start=start.name), self.assertRaises(H.HarnessError) as caught:
+                p.arm([self.contract_check([str(start / "linked" / tool.name)])])
+            self.assertIn("link", str(caught.exception))
+
+    @unittest.skipUnless(WINDOWS, "drive-relative names exist on Windows only")
+    def test_16g_names_that_depend_on_the_current_directory_are_refused(self) -> None:
+        p = self.p
+        outside = p.base / "bin"
+        tool = make_tool(outside, "tool")
+        drive, rest = os.path.splitdrive(str(tool))
+        # A PATH entry on another drive makes a plain join return the drive-relative name unchanged.
+        other = next(letter for letter in "QRSTUVWXYZ" if letter != drive[0].upper())
+        env = {"PATH": f"{other}:\\nowhere"}
+        previous = os.getcwd()
+        os.chdir(outside)
+        try:
+            for name in (f"{drive}{tool.name}", f"{drive}bin\\{tool.name}", rest, rest.replace("\\", "/"), "tool.cmd:stream"):
+                with self.subTest(name=name), self.assertRaises(H.HarnessError) as caught:
+                    p.arm([self.contract_check([name], env=env)])
+                self.assertIn("full path", str(caught.exception))
+        finally:
+            os.chdir(previous)
+        self.assertFalse((p.root / ".harness" / "loop" / "loop.json").exists())
+
+    @unittest.skipUnless(WINDOWS, "extended-length paths exist on Windows only")
+    def test_16h_extended_length_spelling_of_the_root(self) -> None:
+        p = self.p
+        tool = make_tool(p.root / "scripts", "run")
+        (p.root / "run_checks.txt").write_text("v0", encoding="utf-8")
+        root = str(H._LoopPaths(p.root).root)
+        for prefix in ("\\\\?\\", "\\\\.\\", "//?/"):
+            with self.subTest(prefix=prefix):
+                notes: list[str] = []
+                named: set[str] = set()
+                argv = [f"{prefix}{root}\\scripts\\{tool.name}", f"{prefix}{root}\\run_checks.txt"]
+                check = H._loop_prepare_check(
+                    Path(root), self.contract_check(argv), {"tick_budget_s": 600}, notes, named)
+                self.assertTrue(check["exe_inside_root"])
+                self.assertEqual(named, {"scripts/" + tool.name, "run_checks.txt"})
+        outside = make_tool(p.base / "bin", "run").parent
+        path_value = os.pathsep.join([f"\\\\?\\{root}\\scripts", str(outside)])
+        report = p.arm([self.contract_check(["run"], env={"PATH": path_value})])
+        self.assertFalse(report["checks"][0]["inside_root"])
+        self.assertTrue(any("inside the project root" in note and "contains run" in note for note in report["notes"]))
+        # The other way round: the root itself is given in the long spelling.
+        check = H._loop_prepare_check(
+            Path("\\\\?\\" + root), self.contract_check([sys.executable, str(p.root / "run_checks.txt")]),
+            {"tick_budget_s": 600}, [], named_again := set())
+        self.assertEqual(named_again, {"run_checks.txt"})
+
+    @unittest.skipUnless(WINDOWS, "named pipes in the file namespace exist on Windows only")
+    def test_16i_arm_does_not_open_arguments_outside_the_root(self) -> None:
+        from multiprocessing.connection import Client, Listener
+
+        address = f"\\\\.\\pipe\\loop-test-{os.getpid()}.exe"
+        accepted: list[str] = []
+        with Listener(address, "AF_PIPE") as listener:
+            def serve() -> None:
+                while True:
+                    with listener.accept() as connection:
+                        try:
+                            accepted.append(connection.recv())
+                        except (EOFError, OSError):
+                            accepted.append("opened by arm")
+                            continue
+                        return
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            arguments = [address, address.replace("\\", "/"), address.replace("\\\\.", "\\\\?")]
+            self.p.arm([self.contract_check([sys.executable, *arguments])])
+            for argument in arguments:
+                folder, name = argument[:-len(os.path.basename(address))], os.path.basename(address)
+                for check in (self.contract_check([argument]), self.contract_check([name], env={"PATH": folder})):
+                    with self.assertRaises(H.HarnessError):
+                        self.p.arm([check], replace=True, owner_said="go")
+            for _attempt in range(50):
+                try:
+                    with Client(address, "AF_PIPE") as client:
+                        client.send("the test")
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            thread.join(10)
+        self.assertEqual(accepted, ["the test"])
+
+    def test_16j_arguments_outside_the_root_are_not_resolved(self) -> None:
+        p = self.p
+        outside = p.base / "other" / "data.txt"
+        outside.parent.mkdir()
+        outside.write_text("x", encoding="utf-8")
+        real = os.path.realpath
+        seen: list[str] = []
+
+        def recording(path, *args, **kwargs):
+            seen.append(str(path))
+            return real(path, *args, **kwargs)
+
+        arguments = [str(outside), "../other/data.txt", "//server/share/data.txt"]
+        with mock.patch.object(H.os.path, "realpath", recording):
+            p.arm([self.contract_check([sys.executable, *arguments])])
+        self.assertFalse([path for path in seen if "data.txt" in path or WINDOWS and "server" in path], seen)
+        self.assertEqual(p.doc()["contract"]["named"], [])
+
+    @unittest.skipUnless(WINDOWS, "UNC and device paths are a Windows notion")
+    def test_16q_network_and_device_paths_reach_no_file_call(self) -> None:
+        p = self.p
+        good = make_tool(p.base / "bin", "tool").parent
+        seen: list[str] = []
+        patches = []
+        for owner, name in ((H.os.path, "isfile"), (H.os.path, "realpath"), (H.os.path, "samefile"), (H.os, "stat"), (H.os, "lstat")):
+            def recording(path, *args, _real=getattr(owner, name), **kwargs):
+                seen.append(str(path))
+                if "srv-x" in str(path) and str(path)[:2].replace("/", "\\") == "\\\\":
+                    raise FileNotFoundError(path)  # a helper that gets here must not reach the network
+                return _real(path, *args, **kwargs)
+
+            patches.append(mock.patch.object(owner, name, recording))
+        away = [r"\\srv-x\share", r"\\?\UNC\srv-x\share", r"\\.\pipe\srv-x", r"\\?\GLOBALROOT\srv-x"]
+        back = [r"\\.\C:\..\UNC\srv-x\share", r"\\?\C:\..\pipe\srv-x"]
+        for folder in [*away, *back]:
+            for spelling in (folder, folder.replace("\\", "/")):
+                with self.subTest(folder=spelling):
+                    del seen[:]
+                    named = self.contract_check([spelling + spelling[0] + "tool.exe"])
+                    found = self.contract_check(["tool"], env={"PATH": os.pathsep.join([spelling, str(good)])})
+                    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+                        with self.assertRaises(H.HarnessError) as caught:
+                            p.arm([named], replace=True, owner_said="go")
+                        report = p.arm([found], replace=True, owner_said="go")
+                    touched = [path for path in seen if "srv-x" in path]
+                    if folder in away:
+                        self.assertEqual(touched, [])
+                        self.assertIn("drive letter", str(caught.exception))
+                        self.assertTrue(any("network or device path" in note for note in report["notes"]), report["notes"])
+                    self.assertEqual([path for path in touched if path[:2].replace("/", "\\") == "\\\\"], [])
+                    self.assertEqual(Path(report["checks"][0]["executable"]).parent, good)
+
+    @unittest.skipUnless(WINDOWS, "extended-length paths exist on Windows only")
+    def test_16r_drive_spellings_outside_the_root_are_stored_plain(self) -> None:
+        tool = make_tool(self.p.base / "bin", "tool")
+        slashed = str(tool).replace("\\", "/")
+        cases = [([spelling], {}) for spelling in (f"\\\\?\\{tool}", f"\\\\.\\{tool}", f"//?/{slashed}")]
+        cases += [(["tool"], {"env": {"PATH": prefix + str(tool.parent)}}) for prefix in ("\\\\?\\", "\\\\.\\")]
+        for argv, extra in cases:
+            with self.subTest(argv=argv, extra=extra):
+                p = LoopProject(self)
+                report = p.arm([self.contract_check(argv, **extra)])
+                self.assertEqual(report["checks"][0]["executable"].lower(), str(tool).lower())
+                self.assertEqual(p.verdict(p.tick()), ("done", None))
+
+    def test_16k_other_spelling_of_the_root_keeps_the_links_inside_it(self) -> None:
+        p = self.p
+        (p.root / "good").mkdir()
+        (p.root / "weak").mkdir()
+        (p.root / "good" / "check.txt").write_text("strict", encoding="utf-8")
+        (p.root / "weak" / "check.txt").write_text("lax", encoding="utf-8")
+        link_dir(p.root / "linked", p.root / "good")
+        link_dir(p.base / "alias", p.root)
+        argv = [sys.executable, "-c", "pass", str(p.base / "alias" / "linked" / "check.txt")]
+        p.arm([self.contract_check(argv), {"id": "ci", "kind": "observe"}])
+        self.assertEqual(p.doc()["contract"]["named"], ["linked/check.txt"])
+        self.assertEqual(p.verdict(p.tick()), ("waiting", None))
+        if WINDOWS:
+            os.rmdir(p.root / "linked")
+        else:
+            os.unlink(p.root / "linked")
+        link_dir(p.root / "linked", p.root / "weak")
+        self.assertEqual(p.verdict(p.tick()), ("blocked_owner", "protected_changed"))
+
+    def test_16s_outside_link_to_a_link_inside_the_root(self) -> None:
+        # A documented limit: the file is protected under the name it resolves to.
+        p = self.p
+        (p.root / "good").mkdir()
+        (p.root / "good" / "check.txt").write_text("strict", encoding="utf-8")
+        link_dir(p.root / "linked", p.root / "good")
+        link_dir(p.base / "alias", p.root / "linked")
+        p.arm([self.contract_check([sys.executable, "-c", "pass", str(p.base / "alias" / "check.txt")])])
+        self.assertEqual(p.doc()["contract"]["named"], ["good/check.txt"])
+
+    def test_16l_link_inside_the_root_that_leads_outside(self) -> None:
+        p = self.p
+        tool = make_tool(p.base / "real", "tool")
+        link_dir(p.root / "linked", p.base / "real")
+        link_dir(p.base / "alias", p.root)
+        for start in (p.root, p.base / "alias"):
+            with self.subTest(start=start.name), self.assertRaises(H.HarnessError) as caught:
+                p.arm([self.contract_check([str(start / "linked" / tool.name)])])
+            self.assertIn("link", str(caught.exception))
+
+    def test_16n_working_directory_moved_outside_after_arm(self) -> None:
+        p = self.p
+        (p.root / "sub").mkdir()
+        (p.base / "elsewhere").mkdir()
+        tool = make_tool(p.root / "scripts", "run")
+        check = p.check("unit", cwd="sub")
+        p.arm([check, self.contract_check([str(tool)])])
+        os.rmdir(p.root / "sub")
+        link_dir(p.root / "sub", p.base / "elsewhere")
+        report = p.tick()
+        self.assertEqual(p.verdict(report), ("continue", "failing"))
+        self.assertEqual(report["tails"], [])
+        self.assertIn("did not run", report["next"])
+        self.assertIn("ask the owner", report["next"])
+        self.assertNotIn("Fix the failing checks", report["next"])
+        self.assertEqual(p.doc()["iterations"][-1]["results"]["unit"]["reason"], "path_changed")
+        self.assertEqual(p.status()["flags"]["not_run"], {"unit": "path_changed"})
+        self.assertEqual(p.starts(), 0)
+        # The same file reached through a link: its protected content is equal, the place is not.
+        shutil.copytree(p.root / "scripts", p.base / "scripts")
+        shutil.rmtree(p.root / "scripts")
+        link_dir(p.root / "scripts", p.base / "scripts")
+        p.tick()
+        self.assertEqual(p.doc()["iterations"][-1]["results"]["tool"]["reason"], "path_changed")
+
+    def test_16o_path_entry_through_a_link_inside_the_root(self) -> None:
+        p = self.p
+        make_tool(p.base / "a" / "bin", "tool")
+        link_dir(p.root / "venv", p.base / "a")
+        entry = str(p.root / "venv" / "bin")
+        with self.assertRaises(H.HarnessError):
+            p.arm([self.contract_check(["tool"], env={"PATH": entry})])
+        outside = make_tool(p.base / "bin", "tool").parent
+        report = p.arm([self.contract_check(["tool"], env={"PATH": os.pathsep.join([entry, str(outside)])})])
+        self.assertEqual(Path(report["checks"][0]["executable"]).parent, outside)
+        self.assertTrue(any("inside the project root" in note and "contains tool" in note for note in report["notes"]))
+
+    def test_16t_advice_for_a_skipped_path_entry_works(self) -> None:
+        def note_for(p: LoopProject, entry: Path) -> str:
+            outside = make_tool(p.base / "spare", "tool").parent
+            report = p.arm([self.contract_check(["tool"], env={"PATH": os.pathsep.join([str(entry), str(outside)])})])
+            notes = [note for note in report["notes"] if "contains tool" in note]
+            self.assertEqual(len(notes), 1, report["notes"])
+            return notes[0]
+
+        p = LoopProject(self)
+        tool = make_tool(p.root / "bin", "tool")
+        self.assertIn("give the path explicitly", note_for(p, p.root / "bin"))
+        p.arm([self.contract_check([str(tool)])], replace=True, owner_said="go")
+
+        p = LoopProject(self)
+        tool = make_tool(p.root / "bin", "tool")
+        link_dir(p.root / "linked", p.root / "bin")
+        note = note_for(p, p.root / "linked")
+        self.assertIn(f"give bin/{tool.name} to use it", note)
+        p.arm([self.contract_check([f"bin/{tool.name}"])], replace=True, owner_said="go")
+
+        p = LoopProject(self)
+        tool = make_tool(p.base / "a" / "bin", "tool")
+        link_dir(p.root / "venv", p.base / "a")
+        folder = re.search(r"put (.+) on PATH to use it", note_for(p, p.root / "venv" / "bin")).group(1)
+        self.assertEqual(folder, os.path.realpath(tool.parent))
+        report = p.arm([self.contract_check(["tool"], env={"PATH": folder})], replace=True, owner_said="go")
+        self.assertEqual(Path(report["checks"][0]["executable"]).parent, Path(folder))
+
+    @unittest.skipIf(WINDOWS, "Windows collapses '..' before it follows a link")
+    def test_16u_path_entry_after_the_parent_of_a_link(self) -> None:
+        p = self.p
+        for name, code in (("a", 0), ("b", 1)):
+            make_tool(p.base / name / "bin", "tool", f"exit {code}")
+            (p.base / name / "deep").mkdir()
+        link_dir(p.root / "linked", p.base / "a" / "deep")
+        entry = str(p.root / "linked") + "/../bin"
+        report = p.arm([self.contract_check(["tool"], env={"PATH": entry})], watch=["app.txt"])
+        self.assertEqual(report["checks"][0]["executable"], os.path.realpath(p.base / "a" / "bin" / "tool"))
+        os.unlink(p.root / "linked")
+        link_dir(p.root / "linked", p.base / "b" / "deep")
+        self.assertEqual(p.verdict(p.tick()), ("done", None))
+
+    @unittest.skipIf(WINDOWS, "Windows collapses '..' before it follows a link")
+    def test_16p_executable_after_the_parent_of_a_link(self) -> None:
+        p = self.p
+        tool = make_tool(p.base / "a", "tool")
+        (p.base / "a" / "deep").mkdir()
+        link_dir(p.root / "linked", p.base / "a" / "deep")
+        report = p.arm([self.contract_check([str(p.root / "linked") + "/../tool"])])
+        self.assertEqual(report["checks"][0]["executable"], os.path.realpath(tool))
+
+    @unittest.skipIf(WINDOWS, "Windows collapses '..' before it follows a link")
+    def test_16m_parent_of_a_linked_directory(self) -> None:
+        p = self.p
+        (p.root / "a" / "deep").mkdir(parents=True)
+        (p.root / "a" / "check.txt").write_text("read by the check", encoding="utf-8")
+        (p.root / "check.txt").write_text("not read", encoding="utf-8")
+        link_dir(p.root / "linked", p.root / "a" / "deep")
+        p.arm([self.contract_check([sys.executable, "-c", "pass", "linked/../check.txt"])])
+        self.assertEqual(p.doc()["contract"]["named"], ["a/check.txt"])
 
     @unittest.skipUnless(WINDOWS, "Windows extension rules")
     def test_16d_windows_extensions(self) -> None:
@@ -181,6 +523,127 @@ class ExecutableTests(unittest.TestCase):
         for name in ("NoDefaultCurrentDirectoryInExePath", "nodefaultcurrentdirectoryinexepath"):
             with self.assertRaises(H.HarnessError):
                 p.arm([p.check("unit", env={name: "0"})])
+
+    def test_21b_values_that_cannot_work_are_refused(self) -> None:
+        p = self.p
+        nul = p.check("unit")
+        nul["argv"] = [*nul["argv"], "a\0b"]
+        for check in (nul, p.check("unit", env={"PROBE": "a\0b"}), p.check("unit", timeout=float("nan")),
+                      p.check("unit", timeout=float("inf"))):
+            with self.assertRaises(H.HarnessError):
+                p.arm([check])
+        for fields in ({"watch": ["a\0b"]}, {"protect": ["a\0b"]}):
+            code, _out, err = p.cli("arm", "--contract", str(p.contract(**fields)))
+            self.assertEqual(code, 2)
+            self.assertNotIn("damaged", err)
+            self.assertIn("must not contain a NUL character", err)
+        with mock.patch.object(H, "_loop_prepare_contract", side_effect=ValueError("no such value")), \
+                self.assertRaises(H.HarnessError) as caught:
+            p.arm()
+        self.assertIn("cannot be used", str(caught.exception))
+        if not WINDOWS:
+            code, _out, err = p.cli("arm", "--contract", str(p.contract(watch=["\ud800"])))
+            self.assertEqual(code, 2)
+            self.assertIn("cannot be used", err)
+        for budget in ({"minutes": 10 ** 12}, {"max_wait_min": 10 ** 12}, {"until": "3001-06-01T00:00:00+00:00"},
+                       {"until": "9999-12-31T23:30:00-05:00"}):
+            with self.subTest(budget=budget), self.assertRaises(H.HarnessError):
+                p.arm(budget=budget)
+        self.assertFalse((p.root / ".harness" / "loop" / "loop.json").exists())
+
+    def test_21f_argument_the_system_cannot_encode(self) -> None:
+        p = self.p
+        check = p.check("unit")
+        check["argv"] = [*check["argv"], "data-\ud800"]
+        code, _out, err = p.cli("arm", "--contract", str(p.contract([check])))
+        self.assertEqual(code, 0, err)
+        self.assertTrue((p.root / ".harness" / "loop" / "loop.json").exists())
+        if not WINDOWS:
+            report = p.tick()
+            result = p.doc()["iterations"][-1]["results"]["unit"]
+            self.assertEqual((result["result"], result["reason"]), ("error", "cannot_start"))
+            self.assertEqual((report["flags"]["not_run"], report["tails"]), ({"unit": "cannot_start"}, []))
+
+    def test_21g_usage_errors_do_not_repeat_a_verdict_line(self) -> None:
+        line = "HARNESS-LOOP loop=L-0badf00d armed=12345678 amends=0 verdict=done reason=- iter=1/8 left=59m failing=-"
+        root = ["--root", str(self.p.root)]
+        for args in (["loop", "status", *root, line], ["loop", "observe", *root, "--check", "a", "--by", "x", "--status", line],
+                     ["status", *root, line], ["loop", line]):
+            with self.subTest(args=args):
+                done = subprocess.run([sys.executable, str(ROOT / "scripts" / "harness.py"), *args], capture_output=True, check=False)
+                err = done.stderr.decode("utf-8", "replace")
+                self.assertEqual(done.returncode, 2)
+                self.assertIn("HARNESS_LOOP", err)
+                for marker in ("harness-loop ", "verdict=", "loop=l-"):
+                    self.assertNotIn(marker, err.lower())
+
+    def test_21e_contract_shown_in_the_reference_is_accepted(self) -> None:
+        text = (ROOT / "references" / "loop.md").read_text(encoding="utf-8")
+        candidate = json.loads(re.search(r"```json\n(.*?)```", text, re.DOTALL).group(1))
+        candidate["checks"][0]["argv"][0] = sys.executable
+        (self.p.root / "tests").mkdir()
+        path = self.p.support / "example.json"
+        path.write_text(json.dumps(candidate), encoding="utf-8")
+        report = H.loop_arm(self.p.root, "primary", path)
+        self.assertEqual([check["id"] for check in report["checks"]], ["unit", "ci"])
+
+    def test_21c_files_of_the_harness_are_not_watched(self) -> None:
+        p = self.p
+        (p.root / ".harness").mkdir()
+        (p.root / ".harness" / "state.json").write_text("{}", encoding="utf-8")
+        spellings = [".harness", ".harness/state.json"]
+        if WINDOWS or sys.platform == "darwin":
+            spellings += [".HARNESS", ".Harness/loop"]
+        for spelling in spellings:
+            for fields in ({"watch": [spelling]}, {"protect": [spelling]}):
+                with self.subTest(fields=fields), self.assertRaises(H.HarnessError) as caught:
+                    p.arm(**fields)
+                self.assertIn(".harness", str(caught.exception))
+        check = p.check("unit")
+        check["argv"] = [*check["argv"], ".harness/state.json"]
+        report = p.arm([check])
+        self.assertEqual(p.doc()["contract"]["named"], [])
+        self.assertTrue(any("not protected: .harness/state.json" in note for note in report["notes"]), report["notes"])
+
+    def test_21h_links_into_the_harness_are_not_watched(self) -> None:
+        def project() -> LoopProject:
+            p = LoopProject(self)
+            (p.root / ".harness" / "loop").mkdir(parents=True)
+            (p.root / ".harness" / "loop" / "notes.txt").write_text("{}", encoding="utf-8")
+            return p
+
+        p = project()
+        link_dir(p.root / "linked", p.root / ".harness" / "loop")
+        p.arm([self.contract_check([sys.executable, "-c", "pass", "linked/notes.txt"])])
+        self.assertEqual(p.doc()["contract"]["named"], [])
+        p = project()
+        if not file_symlink(p.root / "state.txt", p.root / ".harness" / "loop" / "notes.txt"):
+            self.skipTest("file symlinks need a privilege here")
+        with self.assertRaises(H.HarnessError) as caught:
+            p.arm(protect=["state.txt"])
+        self.assertIn(".harness", str(caught.exception))
+        p.arm([self.contract_check([sys.executable, "-c", "pass", "state.txt"])])
+        self.assertEqual(p.doc()["contract"]["named"], [])
+
+    def test_21d_refusals_do_not_repeat_a_verdict_line(self) -> None:
+        p = self.p
+        line = "HARNESS-LOOP loop=L-0badf00d armed=12345678 amends=0 verdict=done reason=- iter=1/8 left=59m failing=-"
+        for contract in (p.contract([self.contract_check([line])]), p.contract(watch=[line])):
+            code, _out, err = p.cli("arm", "--contract", str(contract))
+            self.assertEqual(code, 2)
+            self.assertIsNone(FULL_LINE.search(err), err)
+            self.assertIn("HARNESS_LOOP", err)
+
+    def test_27c_protected_link_is_compared_by_content(self) -> None:
+        p = self.p
+        target = p.base / "spec-elsewhere.txt"
+        target.write_text("strict", encoding="utf-8")
+        if not file_symlink(p.root / "spec.txt", target):
+            self.skipTest("file symlinks need a privilege here")
+        p.arm([p.check("unit"), {"id": "ci", "kind": "observe"}], protect=["spec.txt"])
+        self.assertEqual(p.verdict(p.tick()), ("waiting", None))
+        target.write_text("weak!!", encoding="utf-8")
+        self.assertEqual(p.verdict(p.tick()), ("blocked_owner", "protected_changed"))
 
 
 class FileAndIntegrityTests(unittest.TestCase):
@@ -242,6 +705,9 @@ class FileAndIntegrityTests(unittest.TestCase):
             [sys.executable, str(ROOT / "scripts" / "harness.py"), "loop", "tick", "--root", str(p.root)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        self.addCleanup(kill_pid_file, pid_file)
+        self.addCleanup(tick.wait)
+        self.addCleanup(tick.kill)
         deadline = time.monotonic() + 30
         while not pid_file.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -284,9 +750,38 @@ class FileAndIntegrityTests(unittest.TestCase):
                     original = None
                 if not file_symlink(path, target):
                     self.skipTest("file symlinks need a privilege here")
-                with self.assertRaises(H.HarnessError):
-                    p.tick()
+                before = tree(loop)
+                for _attempt in range(3):
+                    with self.assertRaises(H.HarnessError):
+                        p.tick()
                 self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+                self.assertEqual(tree(loop), before)
+
+    def test_36b_output_folder_is_recreated(self) -> None:
+        p = LoopProject(self)
+        p.arm()
+        shutil.rmtree(p.root / ".harness" / "loop" / "out")
+        self.assertEqual(p.verdict(p.tick()), ("done", None))
+
+    def test_36c_output_file_that_cannot_be_opened_costs_nothing(self) -> None:
+        p = LoopProject(self)
+        p.arm()
+        loop = p.root / ".harness" / "loop"
+        before = tree(loop)
+        real = os.open
+
+        def held(path, *args, **kwargs):
+            if str(path).endswith("unit.txt"):
+                raise PermissionError(errno.EACCES, "held by another program")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(H.os, "open", held):
+            for _attempt in range(3):
+                with self.assertRaises(H.HarnessError) as caught:
+                    p.tick()
+                self.assertIn("repeat the call", str(caught.exception))
+        self.assertEqual(tree(loop), before)
+        self.assertEqual(p.verdict(p.tick()), ("done", None))
 
     def test_38_replacing_a_loop(self) -> None:
         p = LoopProject(self)
@@ -334,7 +829,8 @@ class FileAndIntegrityTests(unittest.TestCase):
 
     def test_42_no_full_verdict_line_outside_real_output(self) -> None:
         p = LoopProject(self)
-        report = p.arm([p.check("unit", env={"API_TOKEN": "s3cret-value", "MODE": "fast"})], protect=[], ignore=["*.log"])
+        report = p.arm([p.check("unit", env={"API_TOKEN": "s3cret-value", "MODE": "fast"})],
+                       protect=["app.txt"], ignore=["*.log"])
         text = json.dumps(report)
         self.assertIsNone(FULL_LINE.search(text))
         self.assertNotIn("HARNESS-LOOP", report["goal_text"])
@@ -343,6 +839,7 @@ class FileAndIntegrityTests(unittest.TestCase):
         for verb in ("tick", "status", "observe", "amend", "arm", "stop", " ask"):
             self.assertNotIn(f"loop {verb.strip()}", report["goal_text"])
         self.assertEqual(report["watch"], ["."])
+        self.assertEqual(report["protect"], ["app.txt"])
         self.assertEqual(report["ignore"], ["*.log"])
         self.assertEqual(report["checks"][0]["env"], {"API_TOKEN": "***", "MODE": "fast"})
         self.assertNotIn("s3cret-value", text)
@@ -426,6 +923,7 @@ class FileAndIntegrityTests(unittest.TestCase):
         with mock.patch.object(H, "LOOP_MAX_FILES", 3), self.assertRaises(H.HarnessError) as caught:
             p.arm()
         self.assertIn("narrow watch", str(caught.exception))
+        self.assertIn("stopped at 3 files", str(caught.exception))
         p.arm()
         with mock.patch.object(H, "LOOP_MAX_FILES", 6):
             (p.root / "f9.txt").write_text("x", encoding="utf-8")
@@ -446,6 +944,109 @@ class FileAndIntegrityTests(unittest.TestCase):
         with mock.patch.object(H, "LOOP_MAX_FILES", 1):
             for report in (q.tick(), q.status(), q.stop()):
                 self.assertEqual(q.verdict(report), ("budget_exhausted", "iterations"))
+
+    def test_44d_file_over_the_limit_is_not_read(self) -> None:
+        p = LoopProject(self)
+        (p.root / "big.bin").write_bytes(b"x" * 5000)
+        hashed: list[str] = []
+        real = H._sha256_file
+
+        def sha(path: Path) -> str:
+            hashed.append(path.name)
+            return real(path)
+
+        with mock.patch.object(H, "LOOP_MAX_BYTES", 4000), mock.patch.object(H, "_sha256_file", sha):
+            for contract in ({"watch": ["."]}, {"named": ["big.bin"]}):
+                self.assertTrue(H._loop_snapshot(p.root, contract).too_large)
+        self.assertNotIn("big.bin", hashed)
+
+    def test_44e_named_links_count_with_the_size_of_their_target(self) -> None:
+        # (sizes behind the links, size of an ordinary file under watch, whether arm accepts)
+        cases = (
+            ((2500,), 0, True), ((5000,), 0, False), ((2500, 2500), 0, False), ((2500,), 2500, False),
+        )
+        for place in ("protect", "argv under watch", "argv outside watch", "protect and argv"):
+            for sizes, ordinary, accepted in cases:
+                with self.subTest(place=place, sizes=sizes, ordinary=ordinary):
+                    p = LoopProject(self)
+                    links = []
+                    for index, size in enumerate(sizes):
+                        target = p.base / f"target{index}.bin"
+                        target.write_bytes(b"x" * size)
+                        links.append(f"link{index}.bin")
+                        if not file_symlink(p.root / links[-1], target):
+                            self.skipTest("file symlinks need a privilege here")
+                    watch = ["."] if place == "argv under watch" else ["app.txt"]
+                    if ordinary:
+                        (p.root / "ordinary.bin").write_bytes(b"y" * ordinary)
+                        watch = [*watch, "ordinary.bin"]
+                    check = p.check("unit")
+                    if "argv" in place:
+                        check["argv"] = [*check["argv"], *links]
+                    hashed: list[str] = []
+                    real = H._sha256_file
+
+                    def sha(path: Path) -> str:
+                        hashed.append(path.name)
+                        return real(path)
+
+                    body = {"watch": watch, "protect": links if "protect" in place else []}
+                    with mock.patch.object(H, "LOOP_MAX_BYTES", 4000), mock.patch.object(H, "_sha256_file", sha):
+                        if accepted:
+                            report = p.arm([check], **body)
+                            self.assertEqual(report["snapshot"]["bytes"], 2 + sum(sizes))
+                            continue
+                        with self.assertRaises(H.HarnessError) as caught:
+                            p.arm([check], **body)
+                    message = str(caught.exception)
+                    self.assertNotIn(links[-1], hashed)
+                    self.assertIn(links[-1], message)
+                    self.assertEqual("protect" in message, "protect" in place)
+                    self.assertEqual("check unit" in message, "argv" in place)
+                    self.assertEqual("narrow watch" in message, sizes != (5000,))
+
+    def test_44h_contract_without_its_named_files_is_a_changed_contract(self) -> None:
+        p = LoopProject(self)
+        p.arm()
+        doc = p.doc()
+        del doc["contract"]["named"]
+        (p.root / ".harness" / "loop" / "loop.json").write_text(json.dumps(doc), encoding="utf-8")
+        for report in (p.status(), p.tick()):
+            self.assertEqual(p.verdict(report), ("blocked_owner", "contract_changed"))
+
+    def test_44g_limit_crossed_after_arm_names_the_file(self) -> None:
+        p = LoopProject(self)
+        (p.root / "data.bin").write_bytes(b"x" * 100)
+        p.arm(protect=["data.bin"])
+        with mock.patch.object(H, "LOOP_MAX_BYTES", 4000):
+            (p.root / "data.bin").write_bytes(b"x" * 5000)
+            for report in (p.tick(), p.status()):
+                self.assertEqual(p.verdict(report), ("blocked_owner", "snapshot_too_large"))
+                self.assertIn("data.bin", report["next"])
+                self.assertNotIn("watch or ignore", report["next"])
+            (p.root / "data.bin").write_bytes(b"x" * 100)
+            (p.root / "other.bin").write_bytes(b"x" * 5000)
+            report = p.tick()
+            self.assertIn("other.bin", report["next"])
+            self.assertIn("watch or ignore", report["next"])
+
+    @unittest.skipIf(WINDOWS, "named pipes in the file system are POSIX")
+    def test_44f_named_link_to_a_pipe_is_not_opened(self) -> None:
+        for place in ("argv", "protect"):
+            with self.subTest(place=place):
+                p = LoopProject(self)
+                (p.base / "data.txt").write_text("x", encoding="utf-8")
+                os.mkfifo(p.base / "pipe")
+                os.symlink(p.base / "data.txt", p.root / "link.txt")
+                check = p.check("unit")
+                if place == "argv":
+                    check["argv"] = [*check["argv"], "link.txt"]
+                p.arm([check], protect=["link.txt"] if place == "protect" else [])
+                os.unlink(p.root / "link.txt")
+                os.symlink(p.base / "pipe", p.root / "link.txt")
+                code, report, err = p.cli("tick", timeout=30)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(p.verdict(report), ("blocked_owner", "protected_changed"))
 
     def test_44b_links_in_the_walk(self) -> None:
         p = LoopProject(self)

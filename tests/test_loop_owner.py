@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from scripts import harness as H
 try:
-    from tests.loop_support import LoopProject
+    from tests.loop_support import LoopProject, tree
 except ImportError:  # the public repository runs the tests folder as top level
-    from loop_support import LoopProject
+    from loop_support import LoopProject, tree
 
 
 def ci(owner_go: bool = False) -> dict:
@@ -64,6 +65,7 @@ class ObservationTests(unittest.TestCase):
         report = p.tick()
         self.assertEqual(p.verdict(report), ("waiting", None))
         self.assertIn("Wait for ci", report["next"])
+        self.assertIn(H._loop_iso(p.clock.now + timedelta(minutes=30)), report["next"])
         p.clock.advance(minutes=31)
         self.assertEqual(p.verdict(p.tick()), ("stalled", "wait_timeout"))
         p.amend(answer="keep waiting")
@@ -72,6 +74,52 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(p.starts("unit"), 1)
         p.clock.advance(minutes=29)
         self.assertEqual(p.verdict(p.tick()), ("waiting", None))
+
+    def test_23d_time_that_passes_while_the_checks_run(self) -> None:
+        # The verdict is judged by the clock after the checks, the start of an iteration by the clock before them.
+        real = H._loop_execute
+        for minutes, fail, expected in (
+            (70, True, ("budget_exhausted", "deadline")), (70, False, ("waiting", None)), (5, True, ("continue", "failing")),
+        ):
+            with self.subTest(minutes=minutes, fail=fail):
+                p = LoopProject(self)
+                if fail:
+                    p.result("unit", "fail")
+                p.arm([p.check("unit"), ci()], budget={"minutes": 60, "max_wait_min": 30})
+
+                def slow(paths, check, record):
+                    result = real(paths, check, record)
+                    p.clock.advance(minutes=minutes)
+                    return result
+
+                with mock.patch.object(H, "_loop_execute", slow):
+                    report = p.tick()
+                self.assertEqual(p.verdict(report), expected)
+                doc = p.doc()
+                self.assertFalse(doc["iterations"][-1]["final"])
+                self.assertEqual(doc["verdict"]["at"], H._loop_iso(p.clock.now))
+                self.assertIn(f"left={max(0, 60 - minutes)}m", report["verdict_line"])
+                if expected[0] == "waiting":  # the wait window starts when waiting starts
+                    self.assertIn(H._loop_iso(p.clock.now + timedelta(minutes=30)), report["next"])
+                    p.clock.advance(minutes=29)
+                    self.assertEqual(p.verdict(p.tick()), ("waiting", None))
+
+    def test_23e_clock_after_a_check_that_changed_a_watched_file(self) -> None:
+        p = self.p
+        p.control("unit", write={"app.txt": "changed"})
+        p.arm(budget={"minutes": 60})
+        real = H._loop_execute
+
+        def slow(paths, check, record):
+            result = real(paths, check, record)
+            p.clock.advance(minutes=70)
+            return result
+
+        with mock.patch.object(H, "_loop_execute", slow):
+            report = p.tick()
+        self.assertEqual(p.verdict(report), ("continue", "watch_unstable"))
+        self.assertEqual(p.doc()["verdict"]["at"], H._loop_iso(p.clock.now))
+        self.assertIn("left=0m", report["verdict_line"])
 
     def test_23b_observe_after_the_window(self) -> None:
         p = self.p
@@ -120,23 +168,24 @@ class ObservationTests(unittest.TestCase):
         p = self.p
         (p.root / "sub").mkdir()
         p.arm([p.check("a", timeout=5), p.check("b", timeout=5), ci()], budget={"tick_budget_s": 5})
+
+        def refused(check: str = "ci", **kw) -> str:
+            before = p.doc()
+            with self.assertRaises(H.HarnessError) as caught:
+                p.observe(check, "passed", **kw)
+            self.assertEqual(p.doc(), before)
+            return str(caught.exception)
+
         p.tick()  # unfinished iteration
-        with self.assertRaises(H.HarnessError) as caught:
-            p.observe("ci", "passed")
-        self.assertIn("tick", str(caught.exception))
+        self.assertIn("tick", refused())
         p.tick()
         p.edit()
-        revision = p.doc()["revision"]
-        with self.assertRaises(H.HarnessError):
-            p.observe("ci", "passed")  # edited since the iteration
+        refused()  # edited since the iteration
         p.tick()
         p.tick()
         for evidence in ("../outside.txt", "missing.txt", "sub"):
-            with self.assertRaises(H.HarnessError):
-                p.observe("ci", "passed", evidence=evidence)
-        with self.assertRaises(H.HarnessError):
-            p.observe("unit-x", "passed")
-        revision = p.doc()["revision"]
+            refused(evidence=evidence)
+        refused("unit-x")
         doc = p.doc()
         doc["contract"]["goal"] = "something else"
         p.save(doc)
@@ -149,8 +198,10 @@ class ObservationTests(unittest.TestCase):
         p.arm([p.check("unit"), ci()])
         p.tick()
         p.observe("ci", "passed")
+        before = p.doc()
         with self.assertRaises(H.HarnessError):
             p.observe("ci", "failed")
+        self.assertEqual(p.doc(), before)
 
     def test_27_protected_files(self) -> None:
         p = self.p
@@ -172,6 +223,8 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(p.doc()["iterations_used"], 1)
         (p.root / "tests" / "test_a.py").write_text("a", encoding="utf-8")
         self.assertEqual(p.verdict(p.tick()), ("waiting", None))
+        # Nothing failed and the snapshot is the same again: the finished iteration still holds.
+        self.assertEqual((p.starts(), p.doc()["iterations_used"]), (starts, 1))
         (p.root / "run.py").write_text("print(2)", encoding="utf-8")
         self.assertEqual(p.verdict(p.tick()), ("blocked_owner", "protected_changed"))
         p.amend(accept_protected=True)
@@ -185,6 +238,19 @@ class ObservationTests(unittest.TestCase):
         report = p.tick()
         self.assertEqual(report["flags"].get("protect_added"), ["tests/conftest.py"])
         self.assertNotEqual(report["reason"], "protected_changed")
+
+    def test_27b_restored_file_after_a_failed_iteration(self) -> None:
+        p = self.p
+        (p.root / "spec.txt").write_text("a", encoding="utf-8")
+        p.result("unit", "fail")
+        p.arm(protect=["spec.txt"])
+        self.assertEqual(p.verdict(p.tick()), ("continue", "failing"))
+        (p.root / "spec.txt").write_text("weak", encoding="utf-8")
+        self.assertEqual(p.verdict(p.tick()), ("blocked_owner", "protected_changed"))
+        self.assertEqual(p.starts(), 1)
+        (p.root / "spec.txt").write_text("a", encoding="utf-8")
+        self.assertEqual(p.verdict(p.tick()), ("continue", "failing"))
+        self.assertEqual((p.starts(), p.doc()["iterations_used"]), (2, 2))
 
     def test_28_contract_edited_by_hand(self) -> None:
         p = self.p
@@ -207,13 +273,11 @@ class ObservationTests(unittest.TestCase):
         p.arm()
         copy = p.base / "copy"
         shutil.copytree(p.root, copy)
-        before = (copy / ".harness" / "loop" / "loop.json").read_bytes()
+        before = tree(copy / ".harness" / "loop")
         report = H.loop_tick(copy, "primary")
         self.assertEqual(p.verdict(report), ("blocked_owner", "foreign_contract"))
-        self.assertEqual((copy / ".harness" / "loop" / "loop.json").read_bytes(), before)
+        self.assertEqual(tree(copy / ".harness" / "loop"), before)
         self.assertEqual(p.starts(), 0)
-        from unittest import mock
-
         with mock.patch.object(H, "process_table_id", return_value="linux:pid:[999]"):
             self.assertEqual(p.verdict(p.tick()), ("done", None))
 
@@ -262,6 +326,11 @@ class AmendTests(unittest.TestCase):
         with self.assertRaises(H.HarnessError) as caught:
             p.amend(add_iterations=2)
         self.assertIn("--until", str(caught.exception))
+        self.assertIn("ask the owner", str(caught.exception))
+        for bad in ("2020-01-01T00:00:00+00:00", "3001-06-01T00:00:00+00:00", "soon"):
+            with self.subTest(until=bad), self.assertRaises(H.HarnessError) as caught:
+                p.amend(until=bad)
+            self.assertIn("ask the owner", str(caught.exception))
         until = (p.clock.now + timedelta(minutes=30)).isoformat()
         p.amend(until=until)
         p.edit()
@@ -313,6 +382,8 @@ class AmendTests(unittest.TestCase):
         earlier = (local - timedelta(hours=1)).strftime("%H:%M")
         self.assertEqual(H._loop_parse_until(earlier, now), now + timedelta(hours=23))
         self.assertEqual(H._loop_parse_until("2026-12-12T07:00:00+02:00", now), datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc))
+        for offset in ("+0200", "+02:00"):
+            self.assertEqual(H._loop_parse_until("2026-12-12T07:00:00" + offset, now), datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc))
         for bad in ("2026-12-12T07:00:00", "2026-12-10T07:00:00+02:00", "25:00", "soon"):
             with self.assertRaises(H.HarnessError):
                 H._loop_parse_until(bad, now)

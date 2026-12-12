@@ -9,6 +9,7 @@ import errno
 import fnmatch
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -1405,6 +1406,7 @@ LOOP_BUDGET_DEFAULTS = {
     "reassess_at": 3,
     "ask_at": 5,
 }
+LOOP_BUDGET_MAX = 1_000_000
 LOOP_STATUSES = ("active", "done", "budget_exhausted", "stalled", "stopped")
 LOOP_TERMINAL = ("done", "budget_exhausted", "stalled", "stopped")
 LOOP_WIN_EXTS = (".com", ".exe", ".bat", ".cmd")
@@ -1472,17 +1474,19 @@ def _loop_parse_until(text: str, now: datetime) -> datetime:
             moment += timedelta(days=1)
         return moment.astimezone(timezone.utc)
     try:
-        value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        # Python 3.10 reads an offset only with a colon.
+        value = datetime.fromisoformat(re.sub(r"(T.*[+-]\d\d)(\d\d)$", r"\1:\2", raw.replace("Z", "+00:00")))
     except ValueError as exc:
         raise HarnessError(
             "until must be ISO 8601 with an offset (2026-12-12T07:00:00+02:00) or local HH:MM"
         ) from exc
     if value.tzinfo is None:
         raise HarnessError("until needs an offset, for example 2026-12-12T07:00:00+02:00, or local HH:MM")
-    value = value.astimezone(timezone.utc)
     if value <= now:
         raise HarnessError("until is already in the past")
-    return value
+    if value.year > 2999:  # Windows cannot show a later moment in local time
+        raise HarnessError("until is too far ahead")
+    return value.astimezone(timezone.utc)
 
 
 def _loop_clean(value: Any) -> Any:
@@ -1563,6 +1567,8 @@ class _LoopPaths:
         st = _loop_lstat(path)
         if st is not None and (_loop_is_link(st) or not stat.S_ISREG(st.st_mode)):
             raise HarnessError(f"{self.rel(path)} must be a regular file, not a link; ask the owner")
+        if st is not None and st.st_nlink > 1:  # writing in place would change the other name too
+            raise HarnessError(f"{self.rel(path)} has a second name (a hard link); ask the owner")
 
     def open(self, path: Path, flags: int) -> int:
         self.check_file(path)
@@ -1668,6 +1674,8 @@ class _LoopStore:
         self.paths = paths
         self.waited = 0.0  # all retries of one command share LOOP_WRITE_RETRY_S
         self.expect: tuple[Any, ...] | None = None
+        self.hint = "run loop status"
+        self.same_loop = False  # whether the last comparison still found the loop this command read
 
     def _wait_or_fail(self, message: str) -> None:
         if self.waited >= LOOP_WRITE_RETRY_S:
@@ -1704,6 +1712,7 @@ class _LoopStore:
 
     def matches(self) -> bool:
         raw = self.read_bytes()
+        self.same_loop = False
         assert self.expect is not None
         if self.expect[0] == "absent":
             return raw is None
@@ -1715,38 +1724,43 @@ class _LoopStore:
             current = _loop_parse(raw)
         except _LoopUnreadable:
             return False
-        return current["loop_id"] == self.expect[1] and current["write_id"] == self.expect[2]
+        self.same_loop = current["loop_id"] == self.expect[1]
+        return self.same_loop and current["write_id"] == self.expect[2]
 
     def verify(self) -> None:
         if not self.matches():
-            raise LoopConflictError("loop.json was changed by another command; run loop status")
+            hint = self.hint if self.same_loop else "run loop status"
+            raise LoopConflictError(f"loop.json was changed by another command; {hint}")
 
     def write(self, doc: dict[str, Any]) -> None:
+        self.paths.check()  # no temporary file behind a link that replaced the loop folder
         base = int(doc.get("revision", 0))
-        while True:
-            self.verify()
-            doc["revision"] = base + 1
-            doc["write_id"] = secrets.token_hex(8)
-            data = (json.dumps(doc, ensure_ascii=True, indent=1) + "\n").encode("ascii")
-            self.paths.check_file(self.paths.file)
-            fd, temp_name = tempfile.mkstemp(prefix=".loop.json.", suffix=".tmp", dir=self.paths.dir)
-            try:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                _loop_replace(temp_name, self.paths.file)
-            except PermissionError:
-                doc["revision"] = base
-                self._wait_or_fail("loop.json could not be replaced; run loop status")
-                continue
-            finally:
+        doc["revision"] = base + 1
+        doc["write_id"] = secrets.token_hex(8)
+        data = (json.dumps(doc, ensure_ascii=True, indent=1) + "\n").encode("ascii")
+        fd, temp_name = tempfile.mkstemp(prefix=".loop.json.", suffix=".tmp", dir=self.paths.dir)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            while True:
+                # Compare right before each replace: fsync and the retries leave time for another writer.
+                self.verify()
                 try:
-                    os.unlink(temp_name)
-                except FileNotFoundError:
-                    pass
-            self.expect = ("doc", doc["loop_id"], doc["write_id"])
-            return
+                    _loop_replace(temp_name, self.paths.file)
+                    break
+                except PermissionError:
+                    self._wait_or_fail("loop.json could not be replaced; run loop status")
+        except BaseException:
+            doc["revision"] = base
+            raise
+        finally:
+            try:
+                os.unlink(temp_name)
+            except FileNotFoundError:
+                pass
+        self.expect = ("doc", doc["loop_id"], doc["write_id"])
 
 
 def _loop_log(paths: _LoopPaths, event: dict[str, Any]) -> None:
@@ -1776,8 +1790,23 @@ def _loop_put_bytes(paths: _LoopPaths, target: Path, data: bytes) -> None:
 
 # --- paths inside the root -------------------------------------------------
 
+def _loop_plain(path: str) -> str:
+    """A normalised path; on Windows without the prefix of the \\\\?\\C:\\ spelling."""
+    if os.name == "nt":
+        path = re.sub(r"^\\\\[?.]\\(?=[A-Za-z]:\\)", "", path.replace("/", "\\"))
+        return os.path.normpath(path)
+    path = re.sub(r"^/+", "/", path)
+    if ".." in path.split("/"):
+        # POSIX follows a link before it applies the "..", so collapsing the text would name another file.
+        current = "/"
+        for part in path.split("/"):
+            current = os.path.dirname(os.path.realpath(current)) if part == ".." else os.path.join(current, part)
+        path = current
+    return os.path.normpath(path)
+
+
 def _loop_cmp(path: str) -> str:
-    value = os.path.normcase(os.path.normpath(path))
+    value = os.path.normcase(_loop_plain(path))
     return value.lower() if sys.platform == "darwin" else value
 
 
@@ -1790,13 +1819,15 @@ def _loop_under(path: str, root: Path) -> bool:
 
 def _loop_abs_entry(entry: str) -> bool:
     if os.name == "nt":
-        return bool(re.match(r"^([A-Za-z]:[\\/]|\\\\)", entry))
+        return bool(re.match(r"^([A-Za-z]:[\\/]|[\\/]{2})", entry))
     return entry.startswith("/")
 
 
 def _loop_rel(raw: object, label: str) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise HarnessError(f"{label}: paths must be non-empty strings")
+    if "\0" in raw:
+        raise HarnessError(f"{label}: a path must not contain a NUL character")
     portable = raw.replace("\\", "/")
     if os.path.isabs(raw) or portable.startswith("/") or re.match(r"^[A-Za-z]:", portable):
         raise HarnessError(f"{label}: use a path relative to the project root: {raw}")
@@ -1808,6 +1839,16 @@ def _loop_rel(raw: object, label: str) -> str:
 
 def _loop_full(root: Path, rel: str) -> Path:
     return root if rel == "." else root.joinpath(*rel.split("/"))
+
+
+def _loop_in_harness(root: Path, rel: str) -> bool:
+    """Whether a path inside the root lies in or leads into .harness, whose files change with every command."""
+    try:
+        if os.path.samefile(root / rel.split("/")[0], root / ".harness"):
+            return True
+    except OSError:
+        pass
+    return _loop_under(str(_loop_full(root, rel)), root / ".harness")
 
 
 def _loop_check_dirs_not_links(root: Path, rel: str, label: str, include_last: bool) -> None:
@@ -1829,6 +1870,8 @@ def _loop_check_dirs_not_links(root: Path, rel: str, label: str, include_last: b
 class _LoopSnapshot:
     def __init__(self) -> None:
         self.lines: dict[str, str] = {}
+        self.sizes: dict[str, int] = {}
+        self.stopped: tuple[str, int] | None = None  # the entry that does not fit the limits, and its size
         self.protect_paths: set[str] = set()
         self.files = 0
         self.bytes = 0
@@ -1839,14 +1882,20 @@ class _LoopSnapshot:
     def add(self, rel: str, line: str, size: int, link: bool, protect: bool) -> None:
         if protect:
             self.protect_paths.add(rel)
-        if rel in self.lines:
-            self.lines[rel] = line
-            return
+        if rel not in self.lines:
+            self.files += 1
+            self.links += int(link)
         self.lines[rel] = line
-        self.files += 1
-        self.bytes += size
-        self.links += int(link)
-        if self.files > LOOP_MAX_FILES or self.bytes > LOOP_MAX_BYTES:
+        # A walk records a link with size 0; a named link then counts with the size of its target.
+        self.bytes += size - self.sizes.get(rel, 0)
+        self.sizes[rel] = size
+        self.room(rel, size)
+
+    def room(self, rel: str, size: int) -> None:
+        """Stop before a file that does not fit the limits is read."""
+        files = self.files + int(rel not in self.lines)
+        if files > LOOP_MAX_FILES or self.bytes + size - self.sizes.get(rel, 0) > LOOP_MAX_BYTES:
+            self.stopped = (rel, size)
             raise _LoopStopWalk()
 
     @property
@@ -1861,6 +1910,7 @@ class _LoopSnapshot:
             "links": self.links,
             "seconds": round(self.seconds, 2),
             "over_limit": self.too_large,
+            **({"stopped_at": self.stopped[0], "stopped_size": self.stopped[1]} if self.stopped else {}),
         }
 
 
@@ -1926,12 +1976,13 @@ def _loop_visit(full: str, rel: str, st: os.stat_result, ignored, snap: _LoopSna
             if child_st is not None:
                 _loop_visit(entry.path, child, child_st, ignored, snap, protect)
     elif stat.S_ISREG(st.st_mode):
+        snap.room(rel, st.st_size)
         line = _loop_file_line(full, rel, st.st_size)
         if line is not None:
             snap.add(rel, line, st.st_size, False, protect)
 
 
-def _loop_named_line(root: Path, rel: str) -> tuple[str, int, bool] | None:
+def _loop_named_line(root: Path, rel: str, snap: _LoopSnapshot) -> tuple[str, int, bool] | None:
     full = str(_loop_full(root, rel))
     st = _loop_lstat(full)
     if st is None:
@@ -1939,11 +1990,15 @@ def _loop_named_line(root: Path, rel: str) -> tuple[str, int, bool] | None:
     if _loop_is_link(st):
         target = _loop_readlink(full)
         try:
-            size = os.stat(full).st_size
-            return f"{rel} | {size} | {_sha256_file(Path(full))} | link {target}", size, True
+            behind = os.stat(full)
+            if stat.S_ISREG(behind.st_mode):  # reading a device or a pipe might never end
+                snap.room(rel, behind.st_size)
+                return f"{rel} | {behind.st_size} | {_sha256_file(Path(full))} | link {target}", behind.st_size, True
         except OSError:
-            return f"{rel} | link | {target}", 0, True
+            pass
+        return f"{rel} | link | {target}", 0, True
     if stat.S_ISREG(st.st_mode):
+        snap.room(rel, st.st_size)
         line = _loop_file_line(full, rel, st.st_size)
         return (line, st.st_size, False) if line else None
     return None
@@ -1960,7 +2015,7 @@ def _loop_snapshot(root: Path, contract: dict[str, Any]) -> _LoopSnapshot:
         for rel in contract.get("protect", []):
             _loop_walk(root, rel, builtin, snap, True)
         for rel in contract.get("named", []):
-            found = _loop_named_line(root, rel)
+            found = _loop_named_line(root, rel, snap)
             if found is None:
                 snap.lines.pop(rel, None)
             else:
@@ -2033,25 +2088,44 @@ def _loop_not_runnable_hint(name: str, found_plain: bool) -> str:
     return f"executable not found: {name}"
 
 
+def _loop_skipped_advice(root: Path, entry: str, name: str) -> str:
+    """How to use a program from a PATH entry that was skipped because it lies inside the root."""
+    found = next((item for item in _loop_candidates(name) if _loop_runnable(os.path.join(entry, item))), None)
+    if found is None:
+        return ""
+    try:
+        _loop_check_dirs_not_links(root, _loop_root_rel(root, os.path.join(entry, found)) or ".", "PATH", include_last=False)
+        return f" (it contains {name}; give the path explicitly to use it)"
+    except HarnessError:
+        real = _loop_plain(os.path.realpath(entry))
+        inside = _loop_root_rel(root, os.path.join(real, found))
+        return f" (it contains {name} behind a link; " + (f"give {inside} to use it)" if inside else f"put {real} on PATH to use it)")
+
+
 def _loop_resolve_exe(root: Path, name: str, env: dict[str, str], notes: list[str]) -> tuple[str, bool]:
     """Find a check's executable once, at arm. Returns (absolute path, inside root)."""
     if not isinstance(name, str) or not name:
         raise HarnessError("argv[0] must be a non-empty string")
+    if os.name == "nt" and not _loop_abs_entry(name) and (":" in name or name[0] in "\\/"):
+        # C:tool and \\dir\\tool.exe would be resolved again at every tick, against its current directory.
+        raise HarnessError(
+            f"executable must be a bare name, a path relative to the project root or a full path with its drive: {name}"
+        )
     separators = ("/", "\\") if os.name == "nt" else ("/",)
     if not any(sep in name for sep in separators):
         path_value = _loop_env_get(env, "PATH")
         if path_value is None:
             path_value = os.environ.get("PATH", "")
         found_plain = False
-        for entry in path_value.split(os.pathsep):
-            if not entry or not _loop_abs_entry(entry):
+        for raw in path_value.split(os.pathsep):
+            if not raw or not _loop_abs_entry(raw):
                 continue
-            if _loop_under(entry, root):
-                has_name = any(_loop_runnable(os.path.join(entry, c)) for c in _loop_candidates(name))
-                notes.append(
-                    f"skipped PATH entry inside the project root: {entry}"
-                    + (f" (it contains {name}; give the path explicitly to use it)" if has_name else "")
-                )
+            entry = _loop_plain(raw)  # the only spelling that is opened and stored
+            if _loop_root_rel(root, os.path.join(entry, name)):
+                notes.append(f"skipped PATH entry inside the project root: {raw}" + _loop_skipped_advice(root, entry, name))
+                continue
+            if os.name == "nt" and entry.startswith("\\\\"):
+                notes.append(f"skipped PATH entry on a network or device path: {raw}")
                 continue
             for candidate in _loop_candidates(name):
                 path = os.path.join(entry, candidate)
@@ -2059,18 +2133,17 @@ def _loop_resolve_exe(root: Path, name: str, env: dict[str, str], notes: list[st
                     return path, False
             found_plain = found_plain or os.path.isfile(os.path.join(entry, name))
         raise HarnessError(_loop_not_runnable_hint(name, found_plain))
-    if os.path.isabs(name) and not _loop_under(os.path.dirname(name), root):
-        for candidate in _loop_candidates(name):
-            if _loop_runnable(candidate):
-                return candidate, False
-        raise HarnessError(_loop_not_runnable_hint(name, os.path.isfile(name)))
-    if os.path.isabs(name):
-        root_text = _loop_cmp(str(root)).rstrip(os.sep) + os.sep
-        if not _loop_cmp(name).startswith(root_text):
-            raise HarnessError(f"executable inside the project root must be given relative to the root: {name}")
-        relative = os.path.normpath(name)[len(root_text):]
-    else:
-        relative = name
+    relative = name
+    if _loop_abs_entry(name):
+        relative = _loop_root_rel(root, name)
+        if relative is None:
+            name = _loop_plain(name)  # the only spelling that is opened and stored
+            if os.name == "nt" and name.startswith("\\\\"):
+                raise HarnessError(f"executable on a network or device path: {name}; use a path with a drive letter")
+            for candidate in _loop_candidates(name):
+                if _loop_runnable(candidate):
+                    return candidate, False
+            raise HarnessError(_loop_not_runnable_hint(name, os.path.isfile(name)))
     rel = _loop_rel(relative, "executable")
     _loop_check_dirs_not_links(root, rel, "executable", include_last=False)
     base = str(_loop_full(root, rel))
@@ -2081,13 +2154,27 @@ def _loop_resolve_exe(root: Path, name: str, env: dict[str, str], notes: list[st
 
 
 def _loop_root_rel(root: Path, path: str) -> str | None:
-    try:
-        relative = os.path.relpath(os.path.normpath(path), str(root))
-    except ValueError:
-        return None
-    if relative == os.curdir or relative.startswith(os.pardir):
-        return None
-    return relative.replace("\\", "/")
+    """A full path relative to the root, or None when it lies outside.
+
+    The path may spell the root differently: /var on macOS, an 8.3 name, a link, another letter case.
+    The file itself is never opened, and a network or device path is compared as text only.
+    """
+    path = _loop_plain(path)
+    base = _loop_plain(os.path.realpath(str(root)))
+    inside = _loop_cmp(base).rstrip(os.sep) + os.sep
+    relative: tuple[str, ...] = ()
+    if _loop_cmp(path).startswith(inside):
+        relative = Path(path).parts[len(Path(base).parts):]
+    elif _loop_abs_entry(path) and not path.startswith("\\\\"):
+        # The outermost directory inside the root wins, so links between the root and the file stay in the result,
+        # except a link before a "..", which _loop_plain has already followed on POSIX.
+        parts = Path(path).parts
+        for count in range(1, len(parts)):
+            real = os.path.realpath(str(Path(*parts[:count])))
+            if (_loop_cmp(real) + os.sep).startswith(inside):
+                relative = Path(_loop_plain(real)).parts[len(Path(base).parts):] + parts[count:]
+                break
+    return "/".join(relative) or None
 
 
 def _loop_prepare_check(root: Path, raw: object, budget: dict[str, Any], notes: list[str], named: set[str]) -> dict[str, Any]:
@@ -2113,8 +2200,10 @@ def _loop_prepare_check(root: Path, raw: object, budget: dict[str, Any], notes: 
     argv = raw.get("argv")
     if not isinstance(argv, list) or not argv or not all(isinstance(item, str) for item in argv):
         raise HarnessError(f"check {check_id}: argv must be a non-empty list of strings")
+    if any("\0" in item for item in argv):
+        raise HarnessError(f"check {check_id}: argv must not contain a NUL character")
     timeout = raw.get("timeout_s", 60)
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < math.inf:
         raise HarnessError(f"check {check_id}: timeout_s must be a positive number")
     if timeout > budget["tick_budget_s"]:
         raise HarnessError(
@@ -2123,10 +2212,10 @@ def _loop_prepare_check(root: Path, raw: object, budget: dict[str, Any], notes: 
         )
     env = raw.get("env", {})
     if not isinstance(env, dict) or not all(
-        isinstance(key, str) and key and "=" not in key and "\0" not in key and isinstance(value, str)
+        isinstance(key, str) and key and "=" not in key and "\0" not in key and isinstance(value, str) and "\0" not in value
         for key, value in env.items()
     ):
-        raise HarnessError(f"check {check_id}: env must map variable names to strings")
+        raise HarnessError(f"check {check_id}: env must map variable names to strings without NUL characters")
     if any(key.upper() == LOOP_NO_CWD_VAR.upper() for key in env):
         raise HarnessError(f"check {check_id}: env must not set {LOOP_NO_CWD_VAR}")
     cwd_rel = _loop_rel(raw.get("cwd", "."), f"check {check_id} cwd")
@@ -2160,10 +2249,12 @@ def _loop_prepare_check(root: Path, raw: object, budget: dict[str, Any], notes: 
     for argument in argv[1:]:
         if not argument:
             continue
-        candidate = argument if os.path.isabs(argument) else os.path.join(str(cwd), argument)
-        rel = _loop_root_rel(root, candidate)
-        if rel and os.path.isfile(candidate) and ".." not in rel.split("/"):
-            named.add(rel)
+        rel = _loop_root_rel(root, os.path.join(str(cwd), argument))
+        if rel and os.path.isfile(_loop_full(root, rel)):
+            if _loop_in_harness(root, rel):
+                notes.append(f"check {check_id}: a file in .harness is not protected: {rel}")
+            else:
+                named.add(rel)
     return {
         "id": check_id,
         "kind": "cmd",
@@ -2177,8 +2268,8 @@ def _loop_prepare_check(root: Path, raw: object, budget: dict[str, Any], notes: 
 
 
 def _loop_int(value: object, label: str, minimum: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise HarnessError(f"budget.{label} must be an integer of at least {minimum}")
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= LOOP_BUDGET_MAX:
+        raise HarnessError(f"budget.{label} must be an integer from {minimum} to {LOOP_BUDGET_MAX}")
     return value
 
 
@@ -2232,13 +2323,16 @@ def _loop_prepare_contract(root: Path, candidate: object, now: datetime, notes: 
     protect = [_loop_rel(item, "protect") for item in lists["protect"]]
     for label, items in (("watch", watch), ("protect", protect)):
         for rel in items:
+            if _loop_in_harness(root, rel):
+                raise HarnessError(f"{label}: files in .harness change with every command and cannot be listed: {rel}")
             _loop_check_dirs_not_links(root, rel, label, include_last=False)
             if _loop_lstat(_loop_full(root, rel)) is None:
                 raise HarnessError(f"{label} path does not exist: {rel}")
     for rel in protect:
         full = _loop_full(root, rel)
         st = _loop_lstat(full)
-        if st is not None and stat.S_ISREG(st.st_mode):
+        # A link to a file is compared by the bytes behind it, like a file named in argv.
+        if st is not None and (stat.S_ISREG(st.st_mode) or _loop_is_link(st) and os.path.isfile(full)):
             named.add(rel)
     autonomy_raw = candidate.get("autonomy", {})
     if not isinstance(autonomy_raw, dict) or set(autonomy_raw) - {"allowed", "ask"}:
@@ -2539,39 +2633,71 @@ def _loop_check_env(extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def _loop_trim_output(path: Path) -> None:
+def _loop_trim_output(fd: int) -> None:
+    """Keep the end of the output, through the descriptor it was written to."""
     try:
-        with open(path, "r+b") as stream:
-            size = stream.seek(0, os.SEEK_END)
-            if size <= LOOP_OUTPUT_KEEP:
-                return
-            stream.seek(size - LOOP_OUTPUT_KEEP)
-            tail = stream.read()
-            stream.seek(0)
-            stream.write(tail)
-            stream.truncate()
+        size = os.fstat(fd).st_size
+        if size <= LOOP_OUTPUT_KEEP:
+            return
+        os.lseek(fd, size - LOOP_OUTPUT_KEEP, os.SEEK_SET)
+        tail = b""
+        while len(tail) < LOOP_OUTPUT_KEEP:
+            part = os.read(fd, LOOP_OUTPUT_KEEP - len(tail))
+            if not part:
+                break
+            tail += part
+        os.lseek(fd, 0, os.SEEK_SET)
+        written = 0
+        while written < len(tail):
+            written += os.write(fd, tail[written:])
+        os.ftruncate(fd, len(tail))
     except OSError:
         pass
 
 
-def _loop_not_started(exc: OSError, started: float) -> dict[str, Any]:
+def _loop_open_output(paths: _LoopPaths, check: dict[str, Any]) -> int:
+    paths.check()  # a check may have put a link in place of the loop folder
+    target = paths.out / f"{check['id']}.txt"
+    try:
+        paths.out.mkdir(exist_ok=True)
+        return paths.open(target, os.O_RDWR | os.O_CREAT)
+    except OSError as exc:
+        raise HarnessError(f"{paths.rel(target)} cannot be opened ({exc.strerror}); repeat the call") from exc
+
+
+def _loop_path_moved(root: Path, check: dict[str, Any]) -> bool:
+    """Whether a link put in place after arm would take the check outside the root."""
+    if not _loop_under(str(_loop_full(root, check["cwd"])), root):
+        return True
+    if check["exe_inside_root"]:
+        try:
+            _loop_check_dirs_not_links(root, _loop_root_rel(root, check["exe"]) or ".", "executable", include_last=False)
+        except HarnessError:
+            return True
+    return False
+
+
+def _loop_not_started(exc: Exception, started: float) -> dict[str, Any]:
     """The executable exists but the system refused to start it (not a program, no permission)."""
     return {
-        "result": "error", "reason": "cannot_start", "code": None, "errno": exc.errno,
+        "result": "error", "reason": "cannot_start", "code": None, "errno": getattr(exc, "errno", None),
         "seconds": round(_loop_monotonic() - started, 2), "flags": [],
     }
 
 
-def _loop_execute(paths: _LoopPaths, check: dict[str, Any], on_started) -> dict[str, Any]:
-    """Run one cmd check to completion. on_started(pid, start, pgid) records the pid."""
+def _loop_execute(paths: _LoopPaths, check: dict[str, Any], record) -> dict[str, Any]:
+    """Run one cmd check to completion.
+
+    record() writes the run down when nothing but the start itself can still fail;
+    record(pid, start, pgid) adds the process.
+    """
     exe = check["exe"]
-    if not os.path.isfile(exe):
-        return {"result": "error", "reason": "missing_executable", "code": None, "seconds": 0.0, "flags": []}
+    problem = "path_changed" if _loop_path_moved(paths.root, check) else None if os.path.isfile(exe) else "missing_executable"
+    if problem:
+        return {"result": "error", "reason": problem, "code": None, "seconds": 0.0, "flags": []}
     cwd = _loop_full(paths.root, check["cwd"])
     env = _loop_check_env(check.get("env", {}))
-    out_path = paths.out / f"{check['id']}.txt"
-    fd = paths.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
-    output = os.fdopen(fd, "wb")
+    output = os.fdopen(_loop_open_output(paths, check), "w+b")
     flags: list[str] = []
     process: subprocess.Popen | None = None
     job: _LoopJob | None = None
@@ -2594,6 +2720,11 @@ def _loop_execute(paths: _LoopPaths, check: dict[str, Any], on_started) -> dict[
         return _loop_stop_group(process.pid, process)
 
     try:
+        record()
+        try:
+            os.ftruncate(output.fileno(), 0)  # only now: a refused record() leaves the last output in place
+        except OSError as exc:
+            return _loop_not_started(exc, started)
         argv = [exe] + list(check["argv"][1:])
         if windows:
             job = _LoopJob.create()
@@ -2603,7 +2734,7 @@ def _loop_execute(paths: _LoopPaths, check: dict[str, Any], on_started) -> dict[
                     argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=output,
                     stderr=subprocess.STDOUT, creationflags=creation,
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 return _loop_not_started(exc, started)
             if job is not None and not job.adopt(process):
                 job.close()
@@ -2617,11 +2748,11 @@ def _loop_execute(paths: _LoopPaths, check: dict[str, Any], on_started) -> dict[
                     argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL, stdout=output,
                     stderr=subprocess.STDOUT, start_new_session=True,
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 return _loop_not_started(exc, started)
             pgid = process.pid
         state, value = _loop_proc_start(process.pid)
-        on_started(process.pid, value if state == "ok" else None, pgid)
+        record(process.pid, value if state == "ok" else None, pgid)
         if windows and creation & 0x4:
             _loop_resume(process)
         deadline = started + float(check["timeout_s"])
@@ -2650,6 +2781,7 @@ def _loop_execute(paths: _LoopPaths, check: dict[str, Any], on_started) -> dict[
             leftovers = job.active() if job is not None else 1
             if leftovers != 0 and (job is not None or not windows) and not stop_tree():
                 flags.append("kill_incomplete")
+        _loop_trim_output(output.fileno())
     except BaseException:
         if process is not None:
             try:
@@ -2670,14 +2802,27 @@ def _loop_execute(paths: _LoopPaths, check: dict[str, Any], on_started) -> dict[
                 process.wait(LOOP_KILL_WAIT_S)
             except subprocess.TimeoutExpired:
                 pass
-    _loop_trim_output(out_path)
     result["seconds"] = round(_loop_monotonic() - started, 2)
     result["flags"] = sorted(set(flags))
     return result
 
 
+def _loop_run_genuine(run: dict[str, Any]) -> bool:
+    """Whether the helper itself could have written these numbers: anyone can write loop.json."""
+    pid, pgid = run.get("pid"), run.get("pgid")
+    if pid is None and pgid is None:
+        return True
+    if type(pid) is not int or not 1 < pid <= (0xFFFFFFFF if os.name == "nt" else 0x7FFFFFFF):
+        return False
+    if os.name == "nt":
+        return pgid is None
+    return type(pgid) is int and pgid == pid and pgid != os.getpgrp()
+
+
 def _loop_run_state(run: dict[str, Any]) -> str:
     """Classify an unfinished-run record: gone, foreign, ours or orphan."""
+    if not _loop_run_genuine(run):
+        return "orphan"  # never signal such a number
     pid = run.get("pid")
     if pid is None:
         return "gone"
@@ -2772,20 +2917,20 @@ def _loop_assess(doc: dict[str, Any], it: dict[str, Any], now: datetime) -> dict
             break
         same_fail += 1
     visits = [item for item in counted if item["start"] == it["start"] and _loop_sets(doc, item)[0]]
+    if len(visits) == 2:
+        flags["revisit"] = visits[0]["n"]
     exhausted_iterations = doc["iterations_used"] >= budget["max_iterations"]
     if it.get("final") or exhausted_iterations or now >= _loop_deadline(doc):
         doc["status"] = "budget_exhausted"
         reason = "iterations" if exhausted_iterations else "deadline"
-        return {"verdict": "budget_exhausted", "reason": reason, "failing": failing, "unknown": unknown}
+        return {"verdict": "budget_exhausted", "reason": reason, "failing": failing, "unknown": unknown, "flags": flags}
     if len(visits) >= 3:
         doc["status"] = "stalled"
         return {"verdict": "stalled", "reason": "cycle", "failing": failing, "unknown": unknown}
     if budget["ask_at"] > 0 and same_fail >= budget["ask_at"]:
         if "no_progress" not in doc["blocks"]:
             doc["blocks"].append("no_progress")
-        return {"verdict": "blocked_owner", "reason": "no_progress", "failing": failing, "unknown": unknown}
-    if len(visits) == 2:
-        flags["revisit"] = visits[0]["n"]
+        return {"verdict": "blocked_owner", "reason": "no_progress", "failing": failing, "unknown": unknown, "flags": flags}
     if same_fail == budget["reassess_at"]:
         doc["need_note"] = True
         return {"verdict": "reassess", "reason": None, "failing": failing, "unknown": unknown, "flags": flags}
@@ -2810,6 +2955,7 @@ def _loop_record(doc: dict[str, Any], outcome: dict[str, Any], snapshot: str | N
         "iteration": doc["iterations"][-1]["n"] if doc["iterations"] else None,
         "failing": list(outcome.get("failing", [])),
         "unknown": list(outcome.get("unknown", [])),
+        "pending": list(outcome.get("pending", [])),
         "flags": dict(outcome.get("flags", {})),
         "question": outcome.get("question"),
     }
@@ -2877,6 +3023,12 @@ def _loop_next(doc: dict[str, Any], root: Path, outcome: dict[str, Any], now: da
         if reason == "watch_unstable":
             return "A watched file changed while the checks ran; keep the project still (or ask the owner to ignore generated files), then run: " + tick
         if reason == "failing":
+            not_run = _loop_not_run(doc, outcome.get("failing", []))
+            if not_run and set(not_run) == set(outcome["failing"]):
+                known = "The failing checks did not run (see flags.not_run), so there is nothing to fix in the code for them. "
+                if set(not_run.values()) == {"interrupted"}:
+                    return known + "Run again: " + tick
+                return known + f"{LOOP_ASK}: How should " + ", ".join(sorted(not_run)) + " be made to run?"
             return "Fix the failing checks, then run: " + tick
         return "Run: " + tick
     if verdict == "reassess":
@@ -2903,16 +3055,33 @@ def _loop_next(doc: dict[str, Any], root: Path, outcome: dict[str, Any], now: da
         return "Nothing: the loop was stopped."
     if verdict == "blocked_owner" and reason == "changed_after_done":
         return "The loop is finished and the project has changed since; a new check needs a new loop on the owner's word."
+    too_large = "The watched files exceed the snapshot limits; which paths should the loop watch or ignore?"
+    counts = outcome.get("flags", {}).get("snapshot", {})
+    if reason == "snapshot_too_large" and "stopped_at" in counts:
+        place = counts["stopped_at"]
+        if place in doc["contract"]["named"] and counts["stopped_size"] > LOOP_MAX_BYTES:
+            too_large = f"{place} is named by the contract and alone exceeds the snapshot limit; should it be made smaller, or a new loop armed without it?"
+        else:
+            too_large = f"The watched files exceed the snapshot limits at {place}; which paths should the loop watch or ignore?"
+    orphan = (
+        f"A process with pid {outcome.get('pid')}, recorded by an interrupted tick, is alive and cannot be identified as the check. "
+        "Please look at it, end it yourself if it is the check, and say when it is gone."
+    )
+    if reason == "orphan_process" and not _loop_run_genuine(doc.get("run") or {}):
+        orphan = (
+            f"The run record in loop.json (pid {outcome.get('pid')}) is not one the helper writes, so no process was looked at. "
+            "Should the loop be stopped, or a new one armed?"
+        )
     questions = {
         "question": "The executor asked: " + str(outcome.get("question") or ""),
         "owner_go": "May I run the owner-approved checks " + ", ".join(_loop_owner_go(doc, outcome.get("unknown", []))) + "?",
         "protected_changed": "Protected files changed: " + ", ".join(outcome.get("paths", [])) + ". Should they be restored or accepted?",
-        "snapshot_too_large": "The watched files exceed the snapshot limits; which paths should the loop watch or ignore?",
+        "snapshot_too_large": too_large,
         "no_progress": "The same checks keep failing; how should I proceed?",
         "watch_unstable": "Watched files change while the checks run; which generated files should the loop ignore?",
         "contract_changed": "The loop contract was changed outside the helper; should a new loop be armed?",
         "foreign_contract": "This loop belongs to another machine or directory; should a new loop be armed here?",
-        "orphan_process": f"A check process (pid {outcome.get('pid')}) from an interrupted tick is still running and cannot be identified; may it be stopped?",
+        "orphan_process": orphan,
         "iterations": "The iteration budget is used up; add iterations or stop?",
         "deadline": "The time budget is over; extend it or stop?",
         "cycle": "The project returned to the same failing state three times; how should I proceed?",
@@ -2921,14 +3090,31 @@ def _loop_next(doc: dict[str, Any], root: Path, outcome: dict[str, Any], now: da
     return f"{LOOP_ASK}: {questions.get(reason or '', 'How should I proceed?')}"
 
 
+def _loop_verdict_is_current(doc: dict[str, Any]) -> bool:
+    """False when a later iteration, cut off before its verdict, has already replaced results and outputs."""
+    return bool(doc["iterations"]) and (doc.get("verdict") or {}).get("iteration") == doc["iterations"][-1]["n"]
+
+
+def _loop_not_run(doc: dict[str, Any], failing: list[str]) -> dict[str, str]:
+    """Failing checks whose command gave no result of its own, with the reason."""
+    results = doc["iterations"][-1]["results"] if _loop_verdict_is_current(doc) else {}
+    reasons = {check_id: results.get(check_id, {}).get("reason") for check_id in failing}
+    return {
+        check_id: reason for check_id, reason in reasons.items()
+        if reason in ("missing_executable", "path_changed", "cannot_start", "interrupted")
+    }
+
+
 def _loop_tails(paths: _LoopPaths, doc: dict[str, Any], failing: list[str]) -> list[dict[str, Any]]:
     tails = []
-    cmd_ids = {c["id"] for c in _loop_checks(doc, "cmd")}
+    if not _loop_verdict_is_current(doc):
+        return tails
+    # A check that did not run has only the output of an earlier run.
+    cmd_ids = {c["id"] for c in _loop_checks(doc, "cmd")} - set(_loop_not_run(doc, failing))
     for check_id in [item for item in failing if item in cmd_ids][:LOOP_TAIL_CHECKS]:
         path = paths.out / f"{check_id}.txt"
         try:
-            paths.check_file(path)
-            with open(path, "rb") as stream:
+            with os.fdopen(paths.open(path, os.O_RDONLY), "rb") as stream:
                 size = stream.seek(0, os.SEEK_END)
                 stream.seek(max(0, size - 64 * 1024))
                 data = stream.read()
@@ -2948,6 +3134,10 @@ def _loop_report(
     unknown = list(outcome.get("unknown", []))
     flags = dict(outcome.get("flags", {}))
     flags.update(extra_flags or {})
+    flags = _loop_clean(flags)
+    not_run = _loop_not_run(doc, failing)
+    if not_run:  # check ids are printed as in failing
+        flags["not_run"] = {key if LOOP_CHECK_ID_RE.fullmatch(key) else _loop_clean(key): reason for key, reason in not_run.items()}
     report: dict[str, Any] = {
         "verdict_line": _loop_verdict_line(doc, outcome["verdict"], outcome.get("reason"), failing, now),
         "verdict": outcome["verdict"],
@@ -2955,8 +3145,8 @@ def _loop_report(
         "next": _loop_clean(_loop_next(doc, paths.root, outcome, now)),
         "failing": failing,
         "unknown": unknown,
-        "pending": list(outcome.get("pending", [])),
-        "flags": _loop_clean(flags),
+        "pending": list(outcome.get("pending") or []),
+        "flags": flags,
     }
     if outcome.get("paths"):
         report["paths"] = _loop_clean(_loop_few(outcome["paths"]))
@@ -3011,20 +3201,18 @@ def _loop_settle(cmd: _LoopCommand, doc: dict[str, Any], *, write: bool = True) 
     if not write:
         return {}
     pgid = run.get("pgid")
-    if state == "ours":
-        if os.name == "nt":
-            _loop_taskkill(run["pid"])
-        elif pgid:
-            _loop_stop_group(pgid)
-    elif state == "gone" and os.name != "nt" and pgid and _loop_group_exists(pgid):
-        _loop_stop_group(pgid)
+    stopped = True
+    if state == "ours" and os.name == "nt":
+        _loop_taskkill(run["pid"])
+    elif pgid and (state == "ours" or state == "gone" and _loop_group_exists(pgid)):
+        stopped = _loop_stop_group(pgid)
     it = _loop_iteration(doc, run.get("iteration"))
     if it is not None and it.get("closed") is None:
         it["interrupted"][run["check"]] = it["interrupted"].get(run["check"], 0) + 1
     doc["run"] = None
     cmd.store.write(doc)
     _loop_log(cmd.paths, {"event": "run_interrupted", "check": run.get("check"), "pid": run.get("pid"), "process": state})
-    return {"interrupted_run": run.get("check")}
+    return {"interrupted_run": run.get("check"), **({} if stopped else {"kill_incomplete": True})}
 
 
 def _loop_terminal_outcome(doc: dict[str, Any], root: Path) -> tuple[dict[str, Any], Any]:
@@ -3111,6 +3299,8 @@ def loop_tick(root: Path, actor: str, note: str | None = None) -> dict[str, Any]
         if integrity:
             return _loop_report(doc, cmd.paths, {"verdict": "blocked_owner", "reason": integrity}, now)
         _loop_actor(doc, actor)
+        for check in _loop_checks(doc, "cmd"):
+            cmd.paths.check_file(cmd.paths.out / f"{check['id']}.txt")
         flags = _loop_settle(cmd, doc)
         if "orphan_pid" in flags and doc["status"] == "active":
             pid = flags["orphan_pid"]["pid"]
@@ -3167,6 +3357,8 @@ def loop_tick(root: Path, actor: str, note: str | None = None) -> dict[str, Any]
                 raise HarnessError(
                     'the last verdict was reassess: write the new hypothesis and repeat the call with --note "<new hypothesis>"'
                 )
+            for check in _loop_checks(doc, "cmd"):
+                os.close(_loop_open_output(cmd.paths, check))  # refuse before the iteration is counted
             it = _loop_new_iteration(doc, current, deadline_passed)
             if deadline_passed:
                 doc["final_used"] = True
@@ -3200,14 +3392,15 @@ def loop_tick(root: Path, actor: str, note: str | None = None) -> dict[str, Any]
                     break
             first = False
             attempt = it["interrupted"].get(check["id"], 0) + 1
-            doc["run"] = {"check": check["id"], "iteration": it["n"], "attempt": attempt}
-            cmd.store.write(doc)
 
-            def started(pid: int, start: str | None, pgid: int | None) -> None:
-                doc["run"].update({"pid": pid, "start": start, "pgid": pgid})
+            def record(pid: int | None = None, start: str | None = None, pgid: int | None = None) -> None:
+                doc["run"] = {"check": check["id"], "iteration": it["n"], "attempt": attempt}
+                if pid is not None:
+                    doc["run"].update({"pid": pid, "start": start, "pgid": pgid})
                 cmd.store.write(doc)
 
-            result = _loop_execute(cmd.paths, check, started)
+            result = _loop_execute(cmd.paths, check, record)
+            cmd.paths.check()  # before anything else is written: the check may have put links in the loop folder
             run_flags = result.pop("flags", [])
             for flag in run_flags:
                 flags[flag] = True
@@ -3216,6 +3409,7 @@ def loop_tick(root: Path, actor: str, note: str | None = None) -> dict[str, Any]
             it["results"][check["id"]] = result
             doc["run"] = None
             if after.too_large or after.digest != it["start"]:
+                now = _loop_now()
                 outcome = _loop_unstable_outcome(doc, it, after, before)
                 _loop_record(doc, outcome, after.digest, now)
                 cmd.store.write(doc)
@@ -3223,6 +3417,7 @@ def loop_tick(root: Path, actor: str, note: str | None = None) -> dict[str, Any]
                 return _loop_report(doc, cmd.paths, outcome, now, flags)
             if any(c["id"] not in it["results"] for c in _loop_checks(doc, "cmd")):
                 cmd.store.write(doc)
+        now = _loop_now()  # the checks took time: the deadline and the wait window are judged as of now
         pending = [c["id"] for c in _loop_checks(doc, "cmd") if c["id"] not in it["results"]]
         if pending:
             outcome = {"verdict": "continue", "reason": "pending", "pending": pending}
@@ -3332,7 +3527,7 @@ def loop_amend(
     answer: str | None = None, accept_protected: bool = False, ignore: list[str] | None = None,
 ) -> dict[str, Any]:
     if not owner_said or not owner_said.strip():
-        raise HarnessError("amend needs --owner-said with the owner's words")
+        raise HarnessError("amend needs --owner-said with the owner's words; ask the owner")
     with _LoopCommand(root) as cmd:
         cmd.need_loop_dir()
         cmd.lock.acquire(required=True)
@@ -3348,10 +3543,13 @@ def loop_amend(
         before_hash = _loop_contract_hash(doc)
         if add_iterations is not None:
             if add_iterations < 1:
-                raise HarnessError("--add-iterations must be at least 1")
+                raise HarnessError("--add-iterations must be at least 1; ask the owner")
             contract["budget"]["max_iterations"] += add_iterations
         if until is not None:
-            deadline = _loop_parse_until(until, now)
+            try:
+                deadline = _loop_parse_until(until, now)
+            except HarnessError as exc:
+                raise HarnessError(f"{exc}; ask the owner") from exc
             contract["deadline"] = _loop_iso(deadline)
             contract["budget"].pop("minutes", None)
             contract["budget"]["until"] = contract["deadline"]
@@ -3360,7 +3558,7 @@ def loop_amend(
                 doc["iterations"][-1]["final"] = False
         for pattern in ignore or []:
             if not pattern.strip():
-                raise HarnessError("--ignore needs a pattern")
+                raise HarnessError("--ignore needs a pattern; ask the owner")
             contract["ignore"].append(pattern.replace("\\", "/"))
         if accept_protected:
             snap = _loop_snapshot(cmd.paths.root, contract)
@@ -3374,7 +3572,7 @@ def loop_amend(
             if now >= _loop_deadline(doc):
                 missing.append("--until")
             if missing:
-                raise HarnessError("the budget is still exhausted; the owner's amend also needs " + " and ".join(missing))
+                raise HarnessError("the budget is still exhausted; the owner's amend also needs " + " and ".join(missing) + "; ask the owner")
         if doc["status"] in ("budget_exhausted", "stalled"):
             doc["status"] = "active"
         doc["epoch"] += 1
@@ -3425,7 +3623,7 @@ def _loop_status_report(doc: dict[str, Any], paths: _LoopPaths, now: datetime, f
         if recorded is None:
             outcome = {"verdict": "continue", "reason": "armed"}
         else:
-            outcome = {key: recorded.get(key) for key in ("verdict", "reason", "failing", "unknown", "flags", "question")}
+            outcome = {key: recorded.get(key) for key in ("verdict", "reason", "failing", "unknown", "pending", "flags", "question")}
             outcome["flags"] = dict(recorded.get("flags") or {})
             flags["verdict_at"] = recorded.get("at")
             if recorded.get("snapshot") and snap is not None and (snap.too_large or snap.digest != recorded["snapshot"]):
@@ -3549,12 +3747,24 @@ def loop_stop(root: Path, actor: str, reason: str) -> dict[str, Any]:
         return _loop_report(kept, cmd.paths, {"verdict": "stopped", "reason": None}, now, flags)
 
 
+def _loop_named_by(root: Path, contract: dict[str, Any], rel: str) -> str:
+    """Who names a file: protect, a check, or nobody (it was found by a walk)."""
+    owners = ["protect"] if rel in contract["protect"] else []
+    for check in contract["checks"]:
+        if check["kind"] == "cmd" and rel in contract["named"]:
+            cwd = str(_loop_full(root, check["cwd"]))
+            if any(_loop_root_rel(root, os.path.join(cwd, item)) == rel for item in (check["exe"], *check["argv"][1:]) if item):
+                owners.append(f"check {check['id']}")
+    return f", named by {' and '.join(owners)}," if owners else ""
+
+
 def loop_arm(root: Path, actor: str, contract_path: Path, replace: bool = False, owner_said: str | None = None) -> dict[str, Any]:
     try:
         candidate = json.loads(Path(contract_path).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise HarnessError(f"cannot read the contract file: {exc}") from exc
     with _LoopCommand(root, create=True) as cmd:
+        cmd.store.hint = "repeat the call"
         # The loop folder never exists without its .gitignore for long.
         if _loop_lstat(cmd.paths.gitignore) is None:
             _loop_put_bytes(cmd.paths, cmd.paths.gitignore, b"*\n")
@@ -3585,12 +3795,18 @@ def loop_arm(root: Path, actor: str, contract_path: Path, replace: bool = False,
             elif previous is not None and previous.get("run") and previous["run"].get("pid") is not None:
                 flags["orphan_pid"] = {"pid": previous["run"]["pid"], "check": _loop_clean(previous["run"].get("check"))}
         cmd.store.remember(raw, previous)
-        contract = _loop_prepare_contract(cmd.paths.root, candidate, now, notes)
+        try:
+            contract = _loop_prepare_contract(cmd.paths.root, candidate, now, notes)
+        except ValueError as exc:
+            raise HarnessError(f"the contract holds a value that cannot be used: {exc}") from exc
         snap = _loop_snapshot(cmd.paths.root, contract)
         if snap.too_large:
+            rel, size = snap.stopped
+            alone = rel in contract["named"] and size > LOOP_MAX_BYTES
             raise HarnessError(
-                f"the snapshot exceeds {LOOP_MAX_FILES} files or {LOOP_MAX_BYTES // (1024 * 1024)} MB "
-                f"(stopped at {snap.files} files, {snap.bytes} bytes); narrow watch"
+                f"the snapshot exceeds {LOOP_MAX_FILES} files or {LOOP_MAX_BYTES // (1024 * 1024)} MB at {rel}"
+                f"{_loop_named_by(cmd.paths.root, contract, rel)} (stopped at {snap.files} files, {snap.bytes} bytes); "
+                + ("a named file is read whatever watch says, so this contract cannot name it" if alone else "narrow watch")
             )
         contract["protected"] = _loop_protected_records(contract, snap)
         doc: dict[str, Any] = {
@@ -3684,7 +3900,11 @@ def run_loop_command(args: argparse.Namespace) -> dict[str, Any]:
             return loop_stop(args.root, args.actor, args.reason)
         return loop_status(args.root)
     except _LoopUnreadable as exc:
-        raise HarnessError(f"{exc}; ask the owner") from exc
+        raise HarnessError(_loop_clean(f"{exc}; ask the owner")) from exc
+    except (HarnessError, OSError) as exc:
+        # Messages quote paths, names and arguments: defuse them like any other foreign text.
+        kind = LoopConflictError if isinstance(exc, LoopConflictError) else HarnessError
+        raise kind(_loop_clean(str(exc))) from exc
     except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
         raise HarnessError(f"loop.json is damaged ({type(exc).__name__}); ask the owner") from exc
 
@@ -3722,8 +3942,15 @@ def _loop_parser(subcommands: argparse._SubParsersAction) -> None:
         sub.add_argument("--actor", default="primary")
 
 
+class _Parser(argparse.ArgumentParser):
+    """Usage errors echo what was typed, so they are defused like any foreign text; subparsers use this class too."""
+
+    def error(self, message: str) -> None:
+        super().error(_loop_clean(message))
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = _Parser(description=__doc__)
     parser.add_argument("--version", action="version", version="project-harness helper schema 2.0")
     subcommands = parser.add_subparsers(dest="command", required=True)
 

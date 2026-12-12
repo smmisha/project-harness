@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -18,9 +19,13 @@ from unittest import mock
 
 from scripts import harness as H
 try:
-    from tests.loop_support import HELPER, LoopProject, other_system, pid_alive, run_thread, wait_gone
+    from tests.loop_support import (
+        HELPER, LoopProject, abort_after_write, Abort, kill_pid_file, kill_process, other_system, pid_alive, run_thread, tree, wait_gone,
+    )
 except ImportError:  # the public repository runs the tests folder as top level
-    from loop_support import HELPER, LoopProject, other_system, pid_alive, run_thread, wait_gone
+    from loop_support import (
+        HELPER, LoopProject, abort_after_write, Abort, kill_pid_file, kill_process, other_system, pid_alive, run_thread, tree, wait_gone,
+    )
 
 WINDOWS = os.name == "nt"
 
@@ -29,7 +34,7 @@ def read_pid(path: Path, seconds: float = 30) -> int:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if path.exists() and path.read_text(encoding="utf-8").strip():
-            return int(path.read_text(encoding="utf-8"))
+            return int(path.read_text(encoding="utf-8").split()[0])
         time.sleep(0.05)
     raise AssertionError(f"no pid in {path}")
 
@@ -65,6 +70,24 @@ def plant_run(p: LoopProject, pid: int | None, start: str | None, pgid: int | No
     p.save(doc)
 
 
+@contextlib.contextmanager
+def recorded_pids():
+    """The pids of the checks the helper started, also of those that never got to run."""
+    pids: list[int] = []
+    real = H._loop_execute
+
+    def execute(paths, check, record):
+        def remember(pid=None, *rest):
+            if pid is not None:
+                pids.append(pid)
+            record(*(() if pid is None else (pid, *rest)))
+
+        return real(paths, check, remember)
+
+    with mock.patch.object(H, "_loop_execute", execute):
+        yield pids
+
+
 def open_iteration(p: LoopProject) -> None:
     """Arm two checks of which only the first fits one tick, and run that tick."""
     p.arm([p.check("a", timeout=5), p.check("b", timeout=5)], budget={"tick_budget_s": 5})
@@ -79,18 +102,32 @@ class ProcessTests(unittest.TestCase):
     def tree_check(self, name: str, *, sleep: int, child: int) -> tuple[dict, Path, Path]:
         p = self.p
         child_pid, own_pid = p.support / f"{name}-child.pid", p.support / f"{name}-own.pid"
+        for pid_file in (child_pid, own_pid):
+            self.addCleanup(kill_pid_file, pid_file)
         p.control(name, child=child, child_pid=str(child_pid), pid_file=str(own_pid), sleep=sleep)
         check = batch_wrapper(p, name) if WINDOWS else p.check(name)
         return check, child_pid, own_pid
 
+    def test_00_cleanup_kills_only_the_process_that_was_recorded(self) -> None:
+        sleeper = spawn_sleeper(self)
+        _state, start = H._loop_proc_start(sleeper.pid)
+        pid_file = self.p.support / "some.pid"
+        for text in (str(sleeper.pid), f"{sleeper.pid}\n", f"{sleeper.pid}\n{start}0"):
+            pid_file.write_text(text, encoding="utf-8")
+            kill_pid_file(pid_file)
+            self.assertFalse(wait_gone(sleeper.pid, 0.3), text)
+        pid_file.write_text(f"{sleeper.pid}\n{start}", encoding="utf-8")
+        kill_pid_file(pid_file)
+        self.assertTrue(wait_gone(sleeper.pid, 5))
+
     def test_12_timeout_ends_the_whole_tree(self) -> None:
         p = self.p
         check, child_pid, own_pid = self.tree_check("slow", sleep=60, child=60)
-        check["timeout_s"] = 2
+        check["timeout_s"] = 6
         p.arm([check])
         started = time.monotonic()
         report = p.tick()
-        self.assertLess(time.monotonic() - started, 15)
+        self.assertLess(time.monotonic() - started, 20)
         self.assertEqual(p.doc()["iterations"][-1]["results"]["slow"]["result"], "timeout")
         self.assertEqual(p.verdict(report), ("continue", "failing"))
         self.assertTrue(wait_gone(read_pid(own_pid), 3))
@@ -99,6 +136,7 @@ class ProcessTests(unittest.TestCase):
     def test_12b_intermediate_process_left_early(self) -> None:
         p = self.p
         child_pid = p.support / "child.pid"
+        self.addCleanup(kill_pid_file, child_pid)
         p.control("mid", child=60, child_pid=str(child_pid))
         if WINDOWS:
             check = batch_wrapper(p, "mid", f'"{sys.executable}" -c "import time; time.sleep(60)"')
@@ -106,7 +144,7 @@ class ProcessTests(unittest.TestCase):
             argv = p.check("mid")["argv"]
             script = " ".join(f"'{item}'" for item in argv) + "; sleep 60"
             check = {"id": "mid", "kind": "cmd", "argv": ["/bin/sh", "-c", script]}
-        check["timeout_s"] = 3
+        check["timeout_s"] = 6
         p.arm([check])
         p.tick()
         self.assertEqual(p.doc()["iterations"][-1]["results"]["mid"]["result"], "timeout")
@@ -119,10 +157,8 @@ class ProcessTests(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
         os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
-        fake = p.root / "taskkill.cmd"
-        fake.write_text("@echo off\r\necho fake > \"%~dp0fake-ran.txt\"\r\n", encoding="ascii")
         check, child_pid, own_pid = self.tree_check("slow", sleep=60, child=60)
-        check["timeout_s"] = 2
+        check["timeout_s"] = 6
         p.arm([check])
         calls = []
         real_run = subprocess.run
@@ -136,15 +172,34 @@ class ProcessTests(unittest.TestCase):
             report = p.tick()
         self.assertTrue(report["flags"].get("job_unavailable"))
         self.assertTrue(calls)
-        system = H._loop_system_program("taskkill.exe")
-        self.assertTrue(all(call[0] == system for call in calls), calls)
-        self.assertFalse((p.root / "fake-ran.txt").exists())
+        system = os.path.join(os.environ["SystemRoot"], "System32", "taskkill.exe").lower()
+        self.assertEqual({call[0].lower() for call in calls}, {system})
+        self.assertTrue(wait_gone(read_pid(own_pid), 3))
+
+    @unittest.skipUnless(WINDOWS, "the job-less fallback exists on Windows only")
+    def test_12e_taskkill_in_the_current_directory_is_not_run(self) -> None:
+        p = self.p
+        # A real program under that name: run by mistake, it ends nothing and the check survives.
+        shutil.copy(os.path.join(os.environ["SystemRoot"], "System32", "where.exe"), p.root / "taskkill.exe")
+        check, _child_pid, own_pid = self.tree_check("slow", sleep=60, child=60)
+        check["timeout_s"] = 6
+        p.arm([check])
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import harness as H, json\n"
+            "H._LoopJob.create = classmethod(lambda cls: None)\n"
+            "print(json.dumps(H.loop_tick(H.Path(sys.argv[2]), 'primary')))"
+        )
+        environment = {key: value for key, value in os.environ.items() if key.upper() != "NODEFAULTCURRENTDIRECTORYINEXEPATH"}
+        done = subprocess.run([sys.executable, "-c", code, str(HELPER.parent), str(p.root)], cwd=p.root, env=environment,
+                              capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(json.loads(done.stdout)["flags"].get("job_unavailable"))
         self.assertTrue(wait_gone(read_pid(own_pid), 3))
 
     def test_12d_kill_that_does_not_finish_in_time(self) -> None:
         p = self.p
         check, _child_pid, own_pid = self.tree_check("slow", sleep=60, child=60)
-        check["timeout_s"] = 2
+        check["timeout_s"] = 6
         p.arm([check])
         if WINDOWS:
             real = H._LoopJob.terminate
@@ -155,13 +210,14 @@ class ProcessTests(unittest.TestCase):
         started = time.monotonic()
         with patch:
             report = p.tick()
-        self.assertLess(time.monotonic() - started, 15)
+        self.assertLess(time.monotonic() - started, 20)
         self.assertTrue(report["flags"].get("kill_incomplete"))
 
     def test_13_leftover_children_are_stopped(self) -> None:
         p = self.p
         child_pid = p.support / "child.pid"
         probe = p.support / "probe.txt"
+        self.addCleanup(kill_pid_file, child_pid)
         p.control("first", child=60, child_pid=str(child_pid))
         p.control("second", probe=str(child_pid), probe_out=str(probe))
         p.arm([p.check("first"), p.check("second")])
@@ -176,6 +232,8 @@ class ProcessTests(unittest.TestCase):
         p.arm([check], budget={"tick_budget_s": 60})
         tick = subprocess.Popen([sys.executable, str(HELPER), "loop", "tick", "--root", str(p.root)],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(tick.wait)
+        self.addCleanup(tick.kill)
         own, child = read_pid(own_pid), read_pid(child_pid)
         tick.kill()
         tick.wait()
@@ -207,7 +265,7 @@ class ProcessTests(unittest.TestCase):
                 p = LoopProject(self)
                 open_iteration(p)
                 sleeper = spawn_sleeper(self)
-                plant_run(p, sleeper.pid, "not-its-start", None)
+                plant_run(p, sleeper.pid, "not-its-start", None if WINDOWS else sleeper.pid)
                 patch = mock.patch.object(H, "_loop_proc_start", return_value=("denied", None)) if mode == "denied" else contextlib.nullcontext()
                 with patch:
                     report = p.tick()
@@ -215,15 +273,55 @@ class ProcessTests(unittest.TestCase):
                 self.assertEqual(report["verdict"], "done")
                 self.assertEqual(p.starts("b"), 1)
 
+    def test_14g_record_the_helper_would_not_write_is_not_acted_on(self) -> None:
+        sleeper = spawn_sleeper(self)
+        _state, start = H._loop_proc_start(sleeper.pid)
+        records = [(True, None, True), (None, None, 1), (1, None, 1), (0, None, 0), (str(sleeper.pid), start, None), (-1, None, -1)]
+        records.append((2 ** 40, "x", None if WINDOWS else 2 ** 40))
+        records.append((sleeper.pid, start, sleeper.pid) if WINDOWS else (sleeper.pid, start, None))
+        if not WINDOWS:
+            records += [(sleeper.pid, start, 1), (sleeper.pid, start, True), (os.getpgrp(), None, os.getpgrp())]
+            records.append((2 ** 31, "x", 2 ** 31))  # more than a pid_t holds
+        sent: list = []
+        patches = [mock.patch.object(H, "_loop_taskkill", sent.append), mock.patch.object(H, "_loop_stop_group", sent.append)]
+        for pid, recorded, pgid in records:
+            with self.subTest(pid=pid, pgid=pgid):
+                p = LoopProject(self)
+                open_iteration(p)
+                plant_run(p, pid, recorded, pgid)
+                with patches[0], patches[1]:
+                    for call in (p.tick, p.ask, p.status):
+                        report = call()
+                        self.assertEqual(p.verdict(report), ("blocked_owner", "orphan_process"))
+                        self.assertIn("orphan_pid", report["flags"])
+                        self.assertIn("not one the helper writes", report["next"])
+                        self.assertNotIn("is alive", report["next"])
+                        self.assertEqual(report["next"], p.status()["next"])
+                    self.assertEqual(p.verdict(p.stop()), ("stopped", None))
+                self.assertEqual(sent, [])
+                self.assertTrue(pid_alive(sleeper.pid))
+
+    @unittest.skipIf(WINDOWS, "process groups are a POSIX notion")
+    def test_14h_settling_reports_an_incomplete_stop(self) -> None:
+        p = self.p
+        open_iteration(p)
+        sleeper = spawn_sleeper(self)
+        _state, start = H._loop_proc_start(sleeper.pid)
+        plant_run(p, sleeper.pid, start, sleeper.pid)
+        with mock.patch.object(H, "_loop_stop_group", lambda *_args: False):
+            report = p.ask()
+        self.assertTrue(report["flags"].get("kill_incomplete"))
+
     def test_14d_unidentifiable_live_process_blocks(self) -> None:
         p = self.p
         open_iteration(p)
         sleeper = spawn_sleeper(self)
-        plant_run(p, sleeper.pid, None, None)
+        plant_run(p, sleeper.pid, None, None if WINDOWS else sleeper.pid)
         starts = p.starts()
         report = p.tick()
         self.assertEqual(p.verdict(report), ("blocked_owner", "orphan_process"))
         self.assertIn(str(sleeper.pid), report["next"])
+        self.assertIn("is alive", report["next"])
         self.assertEqual(p.verdict(p.status()), ("blocked_owner", "orphan_process"))
         before = p.doc()
         for call in (p.ask, lambda: p.observe("a", "passed")):
@@ -241,8 +339,13 @@ class ProcessTests(unittest.TestCase):
         doc["iterations"][-1]["interrupted"] = {"b": 1}
         p.save(doc)
         plant_run(p, None, None, None)
+        (p.root / ".harness" / "loop" / "out" / "b.txt").write_text("OLD OUTPUT", encoding="utf-8")
         report = p.tick()
         self.assertEqual(report["flags"].get("interrupted_run"), "b")
+        self.assertEqual(report["flags"]["not_run"], {"b": "interrupted"})
+        self.assertEqual(report["tails"], [])
+        self.assertIn("did not run", report["next"])
+        self.assertIn("loop tick", report["next"])
         result = p.doc()["iterations"][-1]["results"]["b"]
         self.assertEqual((result["result"], result["reason"]), ("error", "interrupted"))
         self.assertEqual(p.verdict(report), ("continue", "failing"))
@@ -256,6 +359,7 @@ class ProcessTests(unittest.TestCase):
         leader = subprocess.Popen(["/bin/sh", "-c", f"sleep 60 & echo $! > '{member_pid}'; exit 0"], start_new_session=True)
         leader.wait()
         member = read_pid(member_pid)
+        self.addCleanup(kill_process, member, H._loop_proc_start(member)[1])
         plant_run(p, leader.pid, "gone-start", leader.pid)
         p.tick()
         self.assertTrue(wait_gone(member, 5))
@@ -272,7 +376,82 @@ class ProcessTests(unittest.TestCase):
         result = p.doc()["iterations"][-1]["results"]["unit"]
         self.assertEqual((result["result"], result["reason"]), ("error", "cannot_start"))
         self.assertEqual(p.verdict(report), ("continue", "failing"))
+        self.assertEqual((report["flags"]["not_run"], report["tails"]), ({"unit": "cannot_start"}, []))
         self.assertIsNone(p.doc()["run"])
+
+    def test_17d_start_refused_by_python_is_not_an_interruption(self) -> None:
+        p = self.p
+        p.arm()
+
+        def refuse(*_args, **_kwargs):
+            raise ValueError("embedded null character")
+
+        with mock.patch.object(H.subprocess, "Popen", refuse):
+            report = p.tick()
+        self.assertEqual(p.verdict(report), ("continue", "failing"))
+        iteration = p.doc()["iterations"][-1]
+        self.assertEqual(iteration["results"]["unit"]["reason"], "cannot_start")
+        self.assertEqual(iteration["interrupted"], {})
+        self.assertEqual((report["flags"]["not_run"], report["tails"]), ({"unit": "cannot_start"}, []))
+
+    def test_17e_missing_executable_shows_no_old_output(self) -> None:
+        p = self.p
+        tool = p.base / ("tool.cmd" if WINDOWS else "tool")
+        tool.write_text("@echo OLD OUTPUT\r\n@exit /b 1\r\n" if WINDOWS else "#!/bin/sh\necho OLD OUTPUT\nexit 1\n", encoding="ascii")
+        tool.chmod(0o755)
+        p.arm([{"id": "unit", "kind": "cmd", "argv": [str(tool)]}])
+        self.assertIn("OLD OUTPUT", p.tick()["tails"][0]["tail"])
+        tool.unlink()
+        p.edit()
+        report = p.tick()
+        self.assertEqual(p.doc()["iterations"][-1]["results"]["unit"]["reason"], "missing_executable")
+        self.assertEqual(report["tails"], [])
+        self.assertEqual(report["flags"]["not_run"], {"unit": "missing_executable"})
+        self.assertIn("did not run", report["next"])
+        self.assertIn("ask the owner", report["next"])
+        self.assertNotIn("Fix the failing checks", report["next"])
+
+    def test_17f_refused_start_keeps_the_last_output(self) -> None:
+        p = self.p
+        p.control("unit", print="OLD OUTPUT")
+        p.result("unit", "fail")
+        p.arm()
+        p.tick()
+        out = p.root / ".harness" / "loop" / "out" / "unit.txt"
+        self.assertEqual(out.read_text(encoding="utf-8"), "OLD OUTPUT")
+        p.edit()
+
+        def held(source, target):
+            raise PermissionError(13, "held open")
+
+        with mock.patch.object(H, "_loop_replace", held), self.assertRaises(H.HarnessError):
+            p.tick()
+        self.assertEqual(out.read_text(encoding="utf-8"), "OLD OUTPUT")
+        self.assertEqual(p.starts(), 1)
+        with mock.patch.object(H.os, "ftruncate", side_effect=OSError(5, "input/output error")):
+            report = p.tick()
+        self.assertEqual(report["flags"]["not_run"], {"unit": "cannot_start"})
+        self.assertEqual(p.doc()["iterations"][-1]["interrupted"], {})
+        self.assertEqual(p.starts(), 1)
+
+    def test_17g_checks_that_did_not_run_are_named_like_the_failing_ones(self) -> None:
+        p = self.p
+        tool = p.base / ("tool.cmd" if WINDOWS else "tool")
+        tool.write_text("@echo OLD OUTPUT\r\n@exit /b 1\r\n" if WINDOWS else "#!/bin/sh\necho OLD OUTPUT\nexit 1\n", encoding="ascii")
+        tool.chmod(0o755)
+        p.arm([{"id": "harness-loop", "kind": "cmd", "argv": [str(tool)]}])
+        self.assertIn("OLD OUTPUT", p.tick()["tails"][0]["tail"])
+        p.edit()
+        with abort_after_write(1), self.assertRaises(Abort):
+            p.tick()
+        report = p.status()  # the failing checks are those of the iteration before
+        self.assertEqual(report["failing"], ["harness-loop"])
+        self.assertEqual(report["tails"], [])
+        self.assertNotIn("not_run", report["flags"])
+        tool.unlink()
+        report = p.tick()
+        self.assertEqual(report["failing"], ["harness-loop"])
+        self.assertEqual(report["flags"]["not_run"], {"harness-loop": "missing_executable"})
 
     def test_18_output_that_is_not_utf8(self) -> None:
         p = self.p
@@ -295,6 +474,95 @@ class ProcessTests(unittest.TestCase):
         tail = report["tails"][0]["tail"]
         self.assertLessEqual(len(tail.splitlines()), 30)
         self.assertLessEqual(len(tail), 3000)
+        kept = out.read_bytes()
+        self.assertTrue(kept.rstrip().endswith(b"last line of the output"))
+        self.assertIn("last line of the output", tail)
+        self.assertNotIn(b"first line of the output", kept)
+
+    @unittest.skipIf(WINDOWS, "an open output file cannot be replaced on Windows")
+    def test_19c_trimming_does_not_follow_a_link_put_in_place_by_the_check(self) -> None:
+        p = self.p
+        victim = p.base / "victim.bin"
+        victim.write_bytes(b"v" * (2 * 1024 * 1024))
+        out = p.root / ".harness" / "loop" / "out" / "unit.txt"
+        p.control("unit", big=3 * 1024 * 1024, swap_out=[str(out), str(victim)])
+        p.result("unit", "fail")
+        p.arm()
+        report = p.tick()
+        self.assertEqual(victim.stat().st_size, 2 * 1024 * 1024)
+        self.assertEqual(report["tails"], [])
+
+    def test_19d_file_with_a_second_name_is_not_written(self) -> None:
+        for name in ("out/b.txt", "log.jsonl"):
+            with self.subTest(name=name):
+                p = LoopProject(self)
+                other = p.base / "other.txt" if name == "out/b.txt" else p.root / ".harness" / "events.jsonl"
+                p.control("a", hard_link=[str(other), str(p.root / ".harness" / "loop" / name)])
+                p.control("b", print="output of b")
+                p.arm([p.check("a"), p.check("b")])
+                other.write_text("keep", encoding="utf-8")
+                for _attempt in range(2):
+                    code, _out, err = p.cli("tick")
+                    self.assertEqual(code, 2, err)
+                    self.assertIn("second name", err)
+                    self.assertIn("ask the owner", err)
+                    p.control("a")
+                self.assertEqual(other.read_text(encoding="utf-8"), "keep")
+                self.assertEqual(p.cli("status")[0], 0 if name == "out/b.txt" else 2)
+
+    @unittest.skipIf(WINDOWS, "a folder with open files cannot be renamed on Windows")
+    def test_19e_folder_replaced_by_a_link_during_a_check(self) -> None:
+        for name in ("loop/out", "loop"):
+            with self.subTest(folder=name):
+                p = LoopProject(self)
+                folder = p.root / ".harness" / name
+                outside, moved, state = p.base / "outside", p.base / "moved", p.support / "state.json"
+                if name == "loop/out":
+                    outside.mkdir()
+                    (outside / "b.txt").write_text("keep", encoding="utf-8")
+                p.control("a", swap_dir=[str(folder), str(outside), str(moved), str(state)])
+                p.control("b", print="output of b")
+                p.arm([p.check("a"), p.check("b")])
+                for _attempt in range(2):
+                    code, _out, err = p.cli("tick")
+                    self.assertEqual(code, 2, err)
+                    after = {rel: data.hex() for rel, data in tree(outside).items() if data is not None}
+                    self.assertEqual(after, json.loads(state.read_text(encoding="utf-8")))
+                self.assertEqual(p.starts("b"), 0)
+                # With the real folder back the interrupted check runs again in the same iteration.
+                folder.unlink()
+                moved.rename(folder)
+                p.control("a")
+                self.assertEqual(p.status()["verdict"], "continue")
+                self.assertEqual(p.verdict(p.tick()), ("done", None))
+                self.assertEqual((p.starts("a"), p.doc()["iterations_used"]), (2, 1))
+
+    @unittest.skipIf(WINDOWS, "a folder with open files cannot be renamed on Windows")
+    def test_19f_write_makes_no_file_behind_a_link(self) -> None:
+        p = self.p
+        p.arm()
+        folder, outside, moved = p.root / ".harness" / "loop", p.base / "outside", p.base / "moved"
+        outside.mkdir()
+        (outside / "loop.json").write_bytes((folder / "loop.json").read_bytes())
+        before = (folder / "loop.json").read_bytes()
+        real, real_temp = H._loop_settle, H.tempfile.mkstemp
+        made: list[str] = []
+
+        def settle(*args, **kwargs):
+            folder.rename(moved)
+            folder.symlink_to(outside)
+            return real(*args, **kwargs)
+
+        def mkstemp(*args, **kwargs):
+            made.append(str(kwargs.get("dir")))
+            return real_temp(*args, **kwargs)
+
+        with mock.patch.object(H, "_loop_settle", settle), mock.patch.object(H.tempfile, "mkstemp", mkstemp), \
+                self.assertRaises(H.HarnessError):
+            p.ask()
+        self.assertEqual(made, [])
+        self.assertEqual((moved / "loop.json").read_bytes(), before)
+        self.assertEqual((outside / "loop.json").read_bytes(), before)
 
     def test_19b_output_limit_stops_the_check(self) -> None:
         p = self.p
@@ -303,7 +571,7 @@ class ProcessTests(unittest.TestCase):
         started = time.monotonic()
         with mock.patch.object(H, "LOOP_OUTPUT_LIMIT", 256 * 1024):
             p.tick()
-        self.assertLess(time.monotonic() - started, 15)
+        self.assertLess(time.monotonic() - started, 20)
         result = p.doc()["iterations"][-1]["results"]["unit"]
         self.assertEqual((result["result"], result["reason"]), ("error", "output_limit"))
 
@@ -354,23 +622,31 @@ class WriteRaceTests(unittest.TestCase):
         p = LoopProject(self)
         p.arm()
         path = p.root / ".harness" / "loop" / "loop.json"
-        opened = threading.Event()
+        holder = []
+        real_replace, real_execute = H._loop_replace, H._loop_execute
+        refused = []
 
-        def hold() -> None:
-            with open(path, "rb"):
-                opened.set()
-                time.sleep(0.6)
+        def replace(source, target):
+            try:
+                real_replace(source, target)
+            except PermissionError:
+                refused.append(target)
+                holder.pop().close()
+                raise
 
-        thread = threading.Thread(target=hold)
-        thread.start()
-        opened.wait(5)
-        report = p.tick()
-        thread.join()
+        def execute(*args):
+            holder.append(open(path, "rb"))
+            return real_execute(*args)
+
+        with mock.patch.object(H, "_loop_replace", replace), mock.patch.object(H, "_loop_execute", execute):
+            report = p.tick()
+        self.assertTrue(refused)
         self.assertEqual(p.verdict(report), ("done", None))
 
     def test_35b_pid_write_keeps_failing(self) -> None:
         p = LoopProject(self)
         own_pid = p.support / "own.pid"
+        self.addCleanup(kill_pid_file, own_pid)
         p.control("unit", pid_file=str(own_pid), sleep=30)
         p.arm([p.check("unit", timeout=60)], budget={"tick_budget_s": 60})
         real = H._loop_replace
@@ -383,12 +659,12 @@ class WriteRaceTests(unittest.TestCase):
             real(source, target)
 
         started = time.monotonic()
-        with mock.patch.object(H, "_loop_replace", flaky), self.assertRaises(H.HarnessError):
+        with recorded_pids() as pids, mock.patch.object(H, "_loop_replace", flaky), self.assertRaises(H.HarnessError):
             p.tick()
         self.assertLess(time.monotonic() - started, 10)
         # On Windows the check is still suspended when the pid write fails, so it never runs.
-        if own_pid.exists():
-            self.assertTrue(wait_gone(read_pid(own_pid), 5))
+        self.assertEqual(len(pids), 1)
+        self.assertTrue(wait_gone(pids[0], 5))
         first = p.starts("unit")
         self.assertLessEqual(first, 1)
         self.assertEqual(p.doc()["run"]["check"], "unit")
@@ -431,6 +707,98 @@ class WriteRaceTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 6)
         self.assertEqual(p.starts(), 0)
 
+    def test_35e_second_held_write_gets_only_what_is_left(self) -> None:
+        p = LoopProject(self)
+        p.arm()
+        real = H._loop_replace
+        held = {"source": None, "since": 0.0, "writes": 0}
+
+        def held_a_while(source, target):
+            if source != held["source"]:
+                held.update(source=source, since=time.monotonic(), writes=held["writes"] + 1)
+            if time.monotonic() - held["since"] < 1.5:
+                raise PermissionError(13, "held open")
+            real(source, target)
+
+        with mock.patch.object(H, "_loop_replace", held_a_while), self.assertRaises(H.HarnessError) as caught:
+            p.tick()
+        self.assertIn("could not be replaced", str(caught.exception))
+        self.assertEqual(held["writes"], 2)
+
+    def test_35f_write_that_lands_while_the_new_file_is_flushed(self) -> None:
+        # The comparison is made right before the replace, also before a repeated one.
+        for moment in ("flush", "retry"):
+            with self.subTest(moment=moment):
+                p = LoopProject(self)
+                p.arm()
+                real_sync, real_replace = os.fsync, H._loop_replace
+                done: list[str] = []
+
+                def other_writer() -> None:
+                    if not done:
+                        doc = p.doc()
+                        doc.update(status="stopped", write_id="f" * 16)
+                        p.save(doc)
+                        done.append("stopped")
+
+                def sync(fd):
+                    real_sync(fd)
+                    if moment == "flush":
+                        other_writer()
+
+                def replace(source, target):
+                    if moment == "retry" and not done:
+                        other_writer()
+                        raise PermissionError(13, "held open")
+                    real_replace(source, target)
+
+                with mock.patch.object(H.os, "fsync", sync), mock.patch.object(H, "_loop_replace", replace), \
+                        self.assertRaises(H.LoopConflictError):
+                    p.tick()
+                self.assertEqual(p.doc()["status"], "stopped")
+                self.assertEqual(p.starts(), 0)
+                self.assertEqual([f.name for f in (p.root / ".harness" / "loop").glob(".loop.json*")], [])
+
+    def test_38c_replace_that_meets_another_write_asks_to_repeat(self) -> None:
+        p = LoopProject(self)
+        first = p.arm()["armed"]["loop_id"]
+        real = H._loop_prepare_contract
+
+        def prepare(*args):
+            contract = real(*args)
+            doc = p.doc()
+            doc["write_id"] = "f" * 16
+            p.save(doc)
+            return contract
+
+        with mock.patch.object(H, "_loop_prepare_contract", prepare), self.assertRaises(H.LoopConflictError) as caught:
+            p.arm(replace=True, owner_said="replace it")
+        self.assertIn("repeat the call", str(caught.exception))
+        self.assertEqual(p.doc()["loop_id"], first)
+
+    def test_38d_replace_that_meets_another_loop_asks_to_look(self) -> None:
+        for case in ("other loop", "unreadable", "gone"):
+            with self.subTest(case=case):
+                p = LoopProject(self)
+                open_iteration(p)
+                plant_run(p, None, None, None)
+                path = p.root / ".harness" / "loop" / "loop.json"
+                real = H._loop_run_state
+
+                def run_state(run):
+                    doc = p.doc()
+                    doc["loop_id"] = "L-0badf00d"
+                    if case == "gone":
+                        path.unlink()
+                    else:
+                        path.write_text(json.dumps(doc) if case == "other loop" else "{", encoding="utf-8")
+                    return real(run)
+
+                with mock.patch.object(H, "_loop_run_state", run_state), self.assertRaises(H.LoopConflictError) as caught:
+                    p.arm(replace=True, owner_said="replace it")
+                self.assertIn("run loop status", str(caught.exception))
+                self.assertNotIn("repeat the call", str(caught.exception))
+
     def test_45_survivor_is_stopped_by_the_next_command(self) -> None:
         for command in ("tick_budget", "tick_question", "stop", "ask", "amend"):
             with self.subTest(command=command):
@@ -465,6 +833,24 @@ class WriteRaceTests(unittest.TestCase):
                     report = p.stop()
                 else:
                     report = p.arm(replace=True, owner_said="new loop")
+                self.assertEqual(report["flags"]["orphan_pid"]["pid"], sleeper.pid)
+                self.assertTrue(pid_alive(sleeper.pid))
+
+    def test_45c_foreign_contract_keeps_the_process(self) -> None:
+        for command in ("stop", "arm"):
+            with self.subTest(command=command):
+                p = LoopProject(self)
+                open_iteration(p)
+                sleeper = spawn_sleeper(self)
+                _state, start = H._loop_proc_start(sleeper.pid)
+                plant_run(p, sleeper.pid, start, None if WINDOWS else sleeper.pid)
+                copy = p.base / "copy"
+                shutil.copytree(p.root, copy)
+                self.assertEqual(H.loop_status(copy)["reason"], "foreign_contract")
+                if command == "stop":
+                    report = H.loop_stop(copy, "owner", "stop the copy")
+                else:
+                    report = H.loop_arm(copy, "primary", p.contract(), True, "a new loop here")
                 self.assertEqual(report["flags"]["orphan_pid"]["pid"], sleeper.pid)
                 self.assertTrue(pid_alive(sleeper.pid))
 
@@ -511,7 +897,7 @@ class WriteRaceTests(unittest.TestCase):
     def _race(self, stop_last: bool, delay_recheck_until_tick_ends: bool = False):
         p = LoopProject(self)
         own_pid = p.support / "own.pid"
-        p.control("unit", pid_file=str(own_pid), sleep=1.0)
+        p.control("unit", pid_file=str(own_pid), sleep=1.0 if stop_last else 4.0)
         p.arm()
         real_replace = H._loop_replace
         real_sleep = H._loop_sleep
@@ -553,7 +939,8 @@ class WriteRaceTests(unittest.TestCase):
                 tick_done.wait(20)
             real_sleep(seconds)
 
-        with other_system(), mock.patch.object(H, "_loop_replace", replace), mock.patch.object(H, "_loop_sleep", sleep):
+        with other_system(), recorded_pids() as state["pids"], mock.patch.object(H, "_loop_replace", replace), \
+                mock.patch.object(H, "_loop_sleep", sleep):
             try:
                 tick_result = p.tick()
             except H.LoopConflictError as exc:
@@ -567,8 +954,8 @@ class WriteRaceTests(unittest.TestCase):
         self.assertIsInstance(tick_result, H.LoopConflictError)
         self.assertIn("result", box)
         self.assertEqual(p.doc()["status"], "stopped")
-        if own_pid.exists():
-            self.assertTrue(wait_gone(read_pid(own_pid), 5))
+        for pid in state["pids"]:
+            self.assertTrue(wait_gone(pid, 5))
         self.assertEqual(p.verdict(p.tick()), ("stopped", None))
         self.assertEqual(state["revisions"][0], state["revisions"][1])
 

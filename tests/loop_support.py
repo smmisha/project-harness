@@ -31,6 +31,20 @@ HELPER = ROOT / "scripts" / "harness.py"
 CHECK_SCRIPT = r'''
 import json, os, subprocess, sys, time
 name, control, counter, root = sys.argv[1:5]
+
+
+def write_pid(path, pid):
+    """The pid with its start time, so that a cleanup never kills another process of that number."""
+    import importlib.util
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("loop_helper", @HELPER@)
+    helper = sys.modules["loop_helper"] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    start = helper._loop_proc_start(pid)[1]
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write("%d\n%s" % (pid, start or ""))
+
+
 with open(counter, "a", encoding="utf-8") as stream:
     stream.write(name + "\n")
 conf = {}
@@ -48,9 +62,33 @@ if conf.get("print_hex"):
     sys.stdout.flush()
 if conf.get("big"):
     line = ("x" * 99 + "\n").encode()
+    sys.stdout.buffer.write(b"first line of the output\n")
     for index in range(conf["big"] // 100):
         sys.stdout.buffer.write(line)
+    sys.stdout.buffer.write(b"last line of the output\n")
     sys.stdout.flush()
+if conf.get("swap_out"):
+    os.unlink(conf["swap_out"][0])
+    os.symlink(conf["swap_out"][1], conf["swap_out"][0])
+if conf.get("hard_link"):
+    target, path = conf["hard_link"]
+    os.unlink(path)
+    os.link(target, path)
+if conf.get("swap_dir"):
+    import shutil
+    folder, outside, moved, state = conf["swap_dir"]
+    time.sleep(0.7)  # the helper is still writing down the pid of this process
+    if not os.path.exists(outside):
+        shutil.copytree(folder, outside)
+    os.rename(folder, moved)
+    os.symlink(outside, folder)
+    seen = {}
+    for place, _dirs, files in os.walk(outside):
+        for item in files:
+            with open(os.path.join(place, item), "rb") as stream:
+                seen[os.path.relpath(os.path.join(place, item), outside)] = stream.read().hex()
+    with open(state, "w", encoding="utf-8") as stream:
+        json.dump(seen, stream)
 if conf.get("flood"):
     line = ("y" * 1023 + "\n").encode()
     while True:
@@ -67,11 +105,10 @@ if conf.get("child"):
         [sys.executable, "-c", "import time; time.sleep(%d)" % conf["child"]],
         creationflags=flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    with open(conf["child_pid"], "w", encoding="utf-8") as stream:
-        stream.write(str(child.pid))
+    write_pid(conf["child_pid"], child.pid)
 if conf.get("probe"):
     with open(conf["probe"], encoding="utf-8") as stream:
-        probe_pid = int(stream.read())
+        probe_pid = int(stream.read().split()[0])
     if os.name == "nt":
         import ctypes
         kernel32 = ctypes.WinDLL("kernel32")
@@ -88,8 +125,7 @@ if conf.get("probe"):
     with open(conf["probe_out"], "w", encoding="utf-8") as stream:
         stream.write("alive" if alive else "dead")
 if conf.get("pid_file"):
-    with open(conf["pid_file"], "w", encoding="utf-8") as stream:
-        stream.write(str(os.getpid()))
+    write_pid(conf["pid_file"], os.getpid())
 if conf.get("sleep"):
     time.sleep(conf["sleep"])
 result_path = os.path.join(root, "result_" + name + ".txt")
@@ -98,7 +134,7 @@ if os.path.exists(result_path):
     with open(result_path, encoding="utf-8") as stream:
         result = stream.read().strip()
 sys.exit(0 if result == "pass" else 1)
-'''
+'''.replace("@HELPER@", repr(str(HELPER)))
 
 
 class Abort(BaseException):
@@ -116,6 +152,27 @@ def wait_gone(pid: int, seconds: float = 5.0) -> bool:
             return True
         time.sleep(0.05)
     return not pid_alive(pid)
+
+
+def kill_pid_file(path: Path) -> None:
+    """Cleanup for a check the helper should have stopped itself; the number alone may belong to another process by now."""
+    try:
+        pid, start = path.read_text(encoding="utf-8").split(None, 1)
+        kill_process(int(pid), start.strip())
+    except (OSError, ValueError):
+        pass
+
+
+def kill_process(pid: int, start: str | None) -> None:
+    if start and H._loop_proc_start(pid) == ("ok", start):
+        os.kill(pid, 9)
+
+
+def tree(folder: Path) -> dict[str, bytes | None]:
+    return {
+        item.relative_to(folder).as_posix(): item.read_bytes() if item.is_file() else None
+        for item in sorted(folder.rglob("*"))
+    }
 
 
 class Clock:
@@ -213,14 +270,15 @@ class LoopProject:
     def save(self, doc: dict[str, Any]) -> None:
         (self.root / ".harness" / "loop" / "loop.json").write_text(json.dumps(doc), encoding="utf-8")
 
-    def cli(self, *args: str, env: dict[str, str] | None = None, timeout: float = 120) -> tuple[int, Any, str]:
+    def cli(self, *args: str, env: dict[str, str] | None = None, timeout: float = 120,
+            cwd: Path | None = None) -> tuple[int, Any, str]:
         environment = dict(os.environ)
         environment.pop("PYTHONUTF8", None)
         environment.setdefault("PYTHONIOENCODING", "utf-8")
         environment.update(env or {})
         completed = subprocess.run(
             [sys.executable, str(HELPER), "loop", *args, "--root", str(self.root)],
-            capture_output=True, env=environment, timeout=timeout, check=False,
+            capture_output=True, env=environment, timeout=timeout, check=False, cwd=cwd,
         )
         out = completed.stdout.decode("ascii")
         try:

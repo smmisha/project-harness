@@ -176,6 +176,17 @@ class IterationAndBudgetTests(unittest.TestCase):
         self.assertEqual(verdicts[2], ("continue", "failing", 1))
         self.assertEqual(verdicts[4][:2], ("stalled", "cycle"))
 
+    def test_06b_second_visit_is_marked_with_every_verdict(self) -> None:
+        for budget, expected in (({"ask_at": 2, "reassess_at": 5}, "no_progress"), ({"max_iterations": 2}, "iterations")):
+            with self.subTest(expected=expected):
+                p = LoopProject(self)
+                p.result("unit", "fail")
+                p.arm(budget=budget)
+                p.tick()
+                report = p.tick()
+                self.assertEqual(report["reason"], expected)
+                self.assertEqual(report["flags"].get("revisit"), 1)
+
     def test_07_ticks_without_edits(self) -> None:
         p = self.p
         p.result("unit", "fail")
@@ -195,6 +206,7 @@ class IterationAndBudgetTests(unittest.TestCase):
         report = p.tick()
         self.assertEqual(p.verdict(report), ("continue", "pending"))
         self.assertEqual(report["pending"], ["b", "c"])
+        self.assertEqual(p.status()["pending"], ["b", "c"])
         report = p.tick()
         self.assertEqual(p.verdict(report), ("continue", "pending"))
         report = p.tick()
