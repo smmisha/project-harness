@@ -129,7 +129,7 @@ The helper validates declared state and evidence. It does not prove semantic cor
 
 ## Evidence and limits
 
-The [`2.1.0` validation report](release/validation-report-2.1.0.json) records the archive hashes and the local test runs on Windows 11 and on Ubuntu 26.04.1 under WSL2, including a real loop run on Windows. See the [compatibility matrix](release/compatibility-matrix-2.1.0.md). CI results for 2.1.0 are on the repository's Actions page. No model-behavior evaluation was performed for 2.1.0.
+The [`2.1.0` validation report](release/validation-report-2.1.0.json) records the archive hashes and the local test runs on Windows 11 and on Ubuntu 26.04.1 under WSL2, including a real loop run on Windows. See the [compatibility matrix](release/compatibility-matrix-2.1.0.md). After the merge, the [CI run on the release commit](https://github.com/smmisha/project-harness/actions/runs/48978786242) passed the 236 public tests on Windows, Ubuntu, and macOS GitHub runners with Python 3.10 and 3.15. No model-behavior evaluation was performed for 2.1.0.
 
 The [`2.0.8` validation report](release/validation-report-2.0.8.json) records the archive hashes, the local test runs on Windows 11 and on Ubuntu 26.04.1 under WSL2, and a run of the lock rule with live and exited owners on both sides of Windows and WSL. See the [compatibility matrix](release/compatibility-matrix-2.0.8.md). The CI workflow runs the public tests on Windows, Ubuntu, and macOS with Python 3.10 and 3.15 for every push and pull request; its results are on the repository's Actions page. No model-behavior evaluation was performed for 2.0.8; that change did not touch `SKILL.md`.
 
