@@ -77,7 +77,15 @@ if conf.get("hard_link"):
 if conf.get("swap_dir"):
     import shutil
     folder, outside, moved, state = conf["swap_dir"]
-    time.sleep(0.7)  # the helper is still writing down the pid of this process
+    waited = time.time() + 10  # until the helper has written down the pid of this process
+    while time.time() < waited:
+        try:
+            with open(os.path.join(root, ".harness", "loop", "loop.json"), encoding="utf-8") as stream:
+                if (json.load(stream).get("run") or {}).get("pid") == os.getpid():
+                    break
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.02)
     if not os.path.exists(outside):
         shutil.copytree(folder, outside)
     os.rename(folder, moved)

@@ -16,7 +16,7 @@ in `.harness/loop/` and never touches managed state.
   files and prints one verdict: `continue`, `reassess`, `waiting`, `blocked_owner`, `done`, `budget_exhausted`,
   `stalled`, or `stopped`, with one exact next action. `done` needs every check to pass on one snapshot that
   did not change while they ran, and supports `locally_verified` at most. An `observe` check passes when
-  someone reports it: it counts as a reported result (`includes_reported`), not as a check the helper ran.
+  someone reports that it passed: it counts as a reported result (`includes_reported`), not as a check the helper ran.
 - **Processes.** Each check runs with a time limit and an output limit. On Windows its whole process tree runs
   in a job object and is ended on timeout, after it finishes, and when the helper itself is killed, unless
   Windows cannot create the job (flag `job_unavailable`), in which case descendants may survive; on POSIX its
@@ -34,7 +34,7 @@ in `.harness/loop/` and never touches managed state.
   `loop ask`, never `loop arm` or `loop amend`. Check output in `.harness/loop/out/` may hold secrets.
 
 No model-behavior evaluation was run for 2.1.0: how agents follow the new section is not measured. The tests
-ran on Windows 11 and on Ubuntu 26.04.1 under WSL2. There was no local macOS run: macOS and Python 3.10 are
+ran on Windows 11 and on Ubuntu 26.04.1 under WSL2. There was no local macOS run: macOS and Python 3.10 and 3.15 are
 exercised only by the CI workflow.
 
 ## Earlier changes

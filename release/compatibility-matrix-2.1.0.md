@@ -10,6 +10,7 @@
 | GitHub Actions: Windows, Ubuntu, macOS with Python 3.10 and 3.15 | The pushed candidate passed on Ubuntu and failed on Windows and macOS in one test (`test_16c`, a temp folder spelled differently from its real path); fixed since, and CI of the fixed tree has not run | Not passed yet |
 | macOS (process start times through `proc_pidinfo`, process groups) | Code path exists; no local run | Unverified until CI |
 | Python 3.10 | Checked by reading for 3.11+ APIs; no local interpreter | Unverified until CI |
+| Python 3.11 and 3.13 | No run, locally or in CI | Unverified |
 | Codex, Claude Code, Gemini, and local models following the loop section | No behavioral trial | Unverified |
 | Host `/goal` with the printed goal text | Not run | Unverified |
 

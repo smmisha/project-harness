@@ -492,6 +492,22 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(victim.stat().st_size, 2 * 1024 * 1024)
         self.assertEqual(report["tails"], [])
 
+    def test_17h_not_run_is_taken_from_the_iteration_of_the_verdict(self) -> None:
+        p = self.p
+        tool = p.base / ("tool.cmd" if WINDOWS else "tool")
+        tool.write_text("@exit /b 1\r\n" if WINDOWS else "#!/bin/sh\nexit 1\n", encoding="ascii")
+        tool.chmod(0o755)
+        p.arm([{"id": "first", "kind": "cmd", "argv": [str(tool)]}, p.check("unit")])
+        self.assertEqual(p.tick()["failing"], ["first"])
+        tool.unlink()
+        p.edit()
+        with abort_after_write(2), self.assertRaises(Abort):  # write 1 stores the result of first, write 2 records unit
+            p.tick()
+        self.assertEqual(p.doc()["iterations"][-1]["results"]["first"]["reason"], "missing_executable")
+        report = p.status()  # still the verdict of the iteration before, in which first ran and failed
+        self.assertEqual(report["failing"], ["first"])
+        self.assertNotIn("not_run", report["flags"])
+
     def test_19d_file_with_a_second_name_is_not_written(self) -> None:
         for name in ("out/b.txt", "log.jsonl"):
             with self.subTest(name=name):
@@ -561,6 +577,7 @@ class ProcessTests(unittest.TestCase):
                 self.assertRaises(H.HarnessError):
             p.ask()
         self.assertEqual(made, [])
+        self.assertEqual(sorted(os.listdir(outside)), ["loop.json"])
         self.assertEqual((moved / "loop.json").read_bytes(), before)
         self.assertEqual((outside / "loop.json").read_bytes(), before)
 

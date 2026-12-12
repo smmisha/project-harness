@@ -298,7 +298,9 @@ class ExecutableTests(unittest.TestCase):
 
             patches.append(mock.patch.object(owner, name, recording))
         away = [r"\\srv-x\share", r"\\?\UNC\srv-x\share", r"\\.\pipe\srv-x", r"\\?\GLOBALROOT\srv-x"]
-        back = [r"\\.\C:\..\UNC\srv-x\share", r"\\?\C:\..\pipe\srv-x"]
+        back = {
+            r"\\.\C:\..\UNC\srv-x\share": r"C:\UNC\srv-x\share\tool.exe", r"\\?\C:\..\pipe\srv-x": r"C:\pipe\srv-x\tool.exe",
+        }
         for folder in [*away, *back]:
             for spelling in (folder, folder.replace("\\", "/")):
                 with self.subTest(folder=spelling):
@@ -314,6 +316,8 @@ class ExecutableTests(unittest.TestCase):
                         self.assertEqual(touched, [])
                         self.assertIn("drive letter", str(caught.exception))
                         self.assertTrue(any("network or device path" in note for note in report["notes"]), report["notes"])
+                    else:
+                        self.assertEqual(f"executable not found: {back[folder]}", str(caught.exception))
                     self.assertEqual([path for path in touched if path[:2].replace("/", "\\") == "\\\\"], [])
                     self.assertEqual(Path(report["checks"][0]["executable"]).parent, good)
 
@@ -836,6 +840,7 @@ class FileAndIntegrityTests(unittest.TestCase):
         self.assertNotIn("HARNESS-LOOP", report["goal_text"])
         self.assertIn(report["armed"]["loop_id"], report["goal_text"])
         self.assertIn(report["armed"]["armed"], report["goal_text"])
+        self.assertIn(H.LOOP_ASK, report["goal_text"])
         for verb in ("tick", "status", "observe", "amend", "arm", "stop", " ask"):
             self.assertNotIn(f"loop {verb.strip()}", report["goal_text"])
         self.assertEqual(report["watch"], ["."])
@@ -1004,6 +1009,7 @@ class FileAndIntegrityTests(unittest.TestCase):
                     self.assertEqual("protect" in message, "protect" in place)
                     self.assertEqual("check unit" in message, "argv" in place)
                     self.assertEqual("narrow watch" in message, sizes != (5000,))
+                    self.assertNotIn(", (", message)
 
     def test_44h_contract_without_its_named_files_is_a_changed_contract(self) -> None:
         p = LoopProject(self)

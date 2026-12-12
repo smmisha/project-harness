@@ -1764,6 +1764,7 @@ class _LoopStore:
 
 
 def _loop_log(paths: _LoopPaths, event: dict[str, Any]) -> None:
+    paths.check()  # no line behind a link that replaced the loop folder
     line = json.dumps({"at": _loop_iso(_loop_now()), **event}, ensure_ascii=True, separators=(",", ":"))
     fd = paths.open(paths.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
     try:
@@ -1773,6 +1774,7 @@ def _loop_log(paths: _LoopPaths, event: dict[str, Any]) -> None:
 
 
 def _loop_put_bytes(paths: _LoopPaths, target: Path, data: bytes) -> None:
+    paths.check()  # like every writer here: no file behind a link that replaced the loop folder
     paths.check_file(target)
     fd, temp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     try:
@@ -2992,7 +2994,8 @@ def _loop_goal_text(doc: dict[str, Any]) -> str:
         "The goal cannot be met and work must stop when that line reports budget_exhausted, stalled or stopped, "
         "or blocked_owner that the user has not answered yet, or when the assistant's last turn said it cannot "
         "continue the loop without the user because a loop command failed and following its hint once did not help, "
-        "or its error said to ask the owner, or the call was not allowed, and the user has not answered yet."
+        "or its error said to ask the owner, or the call was not allowed, or the next action printed by the helper "
+        f"said \"{LOOP_ASK}\", and the user has not answered yet."
     )
 
 
@@ -3755,7 +3758,7 @@ def _loop_named_by(root: Path, contract: dict[str, Any], rel: str) -> str:
             cwd = str(_loop_full(root, check["cwd"]))
             if any(_loop_root_rel(root, os.path.join(cwd, item)) == rel for item in (check["exe"], *check["argv"][1:]) if item):
                 owners.append(f"check {check['id']}")
-    return f", named by {' and '.join(owners)}," if owners else ""
+    return f", named by {' and '.join(owners)}" if owners else ""
 
 
 def loop_arm(root: Path, actor: str, contract_path: Path, replace: bool = False, owner_said: str | None = None) -> dict[str, Any]:
