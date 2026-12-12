@@ -1,0 +1,14 @@
+{
+  "name": "project-harness",
+  "displayName": "Project Harness",
+  "version": "2.1.0",
+  "description": "Plan, build, continue, or fix a small project end to end, with tests, recorded state, and a verified handover.",
+  "author": {
+    "name": "socialmediamisha"
+  },
+  "homepage": "https://github.com/smmisha/project-harness",
+  "repository": "https://github.com/smmisha/project-harness",
+  "license": "MIT",
+  "keywords": ["project", "planning", "testing", "verification", "handover", "debugging"],
+  "icon": "./skills/project-harness/assets/icon.svg"
+}
