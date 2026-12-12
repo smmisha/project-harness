@@ -158,12 +158,62 @@
   ],
   "behavioral_evidence": "No model-behavior evaluation was performed for 2.1.0: how agents follow the loop section, and host /goal use, are not measured.",
   "unverified": [
-    "The CI of the pushed candidate passed on Ubuntu and failed on macOS and Windows with one error (test_16c: a temp folder spelled differently from its real path). It is fixed and the aliased_temp runs reproduce the condition, but the CI of the fixed tree has not run",
-    "macOS: process start times through proc_pidinfo and process groups were not run locally",
-    "Python 3.10: no 3.11+ API found by reading; not executed locally",
-    "Python 3.11 and 3.13: not run locally or in CI; Python 3.15: only in the CI matrix",
-    "Linux outside WSL2 on a local machine (only the Ubuntu CI runner)",
+    "Python 3.11 and 3.13: not run locally or in CI",
+    "macOS, and Linux outside WSL2, on a local machine (only the CI runners)",
     "Model behavior with the 2.1.0 instructions, and the host /goal adapter"
   ],
-  "verified_at_utc": "2026-12-12T06:38:33Z"
+  "verified_at_utc": "2026-12-12T06:38:33Z",
+  "ci_runs_after_merge": {
+    "run_url": "https://github.com/smmisha/project-harness/actions/runs/48978786242",
+    "event": "push",
+    "branch": "main",
+    "head_sha": "4d959151524b7a4aec46400abd5b97a3850686e2",
+    "conclusion": "success",
+    "command": "python -m unittest discover -s tests -v",
+    "jobs": [
+      {
+        "runner": "windows-latest",
+        "python": "3.10.11",
+        "tests_run": 236,
+        "skipped": 10,
+        "result": "OK"
+      },
+      {
+        "runner": "windows-latest",
+        "python": "3.15.2",
+        "tests_run": 236,
+        "skipped": 10,
+        "result": "OK"
+      },
+      {
+        "runner": "ubuntu-latest",
+        "python": "3.10.22",
+        "tests_run": 236,
+        "skipped": 11,
+        "result": "OK"
+      },
+      {
+        "runner": "ubuntu-latest",
+        "python": "3.15.2",
+        "tests_run": 236,
+        "skipped": 11,
+        "result": "OK"
+      },
+      {
+        "runner": "macos-latest",
+        "python": "3.10.11",
+        "tests_run": 236,
+        "skipped": 11,
+        "result": "OK"
+      },
+      {
+        "runner": "macos-latest",
+        "python": "3.15.2",
+        "tests_run": 236,
+        "skipped": 11,
+        "result": "OK"
+      }
+    ],
+    "note": "Recorded after the v2.1.0 tag; the archive and its hashes are unchanged. The first CI run of the pull request had failed on Windows and macOS in test_16c (a temp folder spelled differently from its real path); that was fixed before the merge."
+  }
 }

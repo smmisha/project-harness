@@ -7,10 +7,9 @@
 | Ubuntu 26.04.1 under WSL2, Python 3.14.4 | Public tests and the development suite passed, including the POSIX process-group tests, the public tests also with TMPDIR set to a symlink | Verified in WSL2 |
 | Real loop on Windows | `arm`, a failing `python -m unittest`, a fix, `done`, and `status` in a temporary project | Verified once |
 | Package contents | Manifest and ZIP contents agree; two builds produce identical bytes; 20 entries | Verified |
-| GitHub Actions: Windows, Ubuntu, macOS with Python 3.10 and 3.15 | The pushed candidate passed on Ubuntu and failed on Windows and macOS in one test (`test_16c`, a temp folder spelled differently from its real path); fixed since, and CI of the fixed tree has not run | Not passed yet |
-| macOS (process start times through `proc_pidinfo`, process groups) | Code path exists; no local run | Unverified until CI |
-| Python 3.10 | Checked by reading for 3.11+ APIs; no local interpreter | Unverified until CI |
+| GitHub Actions: Windows, Ubuntu, macOS runners with Python 3.10 and 3.15 | 236 public tests passed in all six jobs on the release commit `4d95915`, with 10 skipped on Windows and 11 on Ubuntu and macOS (Python 3.10.11 on Windows and macOS, 3.10.22 on Ubuntu, 3.15.2 on all three) | Verified in CI |
 | Python 3.11 and 3.13 | No run, locally or in CI | Unverified |
+| Linux outside WSL2 on a local machine, and macOS on a local machine | No run; covered only by the CI runners | Unverified locally |
 | Codex, Claude Code, Gemini, and local models following the loop section | No behavioral trial | Unverified |
 | Host `/goal` with the printed goal text | Not run | Unverified |
 
